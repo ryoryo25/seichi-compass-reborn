@@ -14,7 +14,9 @@
     "build": "npm run build --workspace=@seichi/web",
     "test": "npm run test --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
-    "db:push": "npm run db:push --workspace=@seichi/db",
+    "db:prepare": "node --experimental-strip-types scripts/enable-postgis.ts",
+    "db:push": "npm run db:prepare && npm run db:push --workspace=@seichi/db",
+    "db:push:ci": "npm run db:prepare && npm run db:push:ci --workspace=@seichi/db",
     "db:seed": "node --experimental-strip-types scripts/seed-neon.ts",
     "seed:kml": "node --experimental-strip-types scripts/build-seed-from-kml.ts",
     "deploy:api": "npm run deploy --workspace=@seichi/api"

@@ -26,12 +26,15 @@
 3. ローカル端末のターミナルで、リポジトリルートから以下のコマンドを **1回だけ** 実行してスキーマ作成・PostGIS 空間インデックス構築・初期聖地データ（4,270スポット）の投入を行います。
 
 ```bash
-# 1. テーブル・PostGIS拡張・空間インデックスの反映
+# 1. PostGIS拡張の自動有効化 & テーブル・空間インデックスの反映
 DATABASE_URL="コピーしたNeon接続URL" npm run db:push
 
 # 2. 日向坂46 初期聖地データ（4,270ヶ所 / 4,501エピソード）のシード投入
 DATABASE_URL="コピーしたNeon接続URL" npm run db:seed
 ```
+
+> [!NOTE]
+> `npm run db:push` は内部で [`scripts/enable-postgis.ts`](../scripts/enable-postgis.ts)（`CREATE EXTENSION IF NOT EXISTS postgis;`）を自動実行してから Drizzle スキーマを反映するため、新規作成したばかりの Neon DB でもそのまま実行できます。
 
 ---
 
@@ -158,3 +161,13 @@ npx expo run:android --device
   ```sql
   UPDATE users SET role = 'admin' WHERE email = 'あなたのメールアドレス';
   ```
+
+---
+
+## 7. CI/CD（GitHub Actions）
+
+リポジトリには以下の GitHub Actions ワークフローを設定しています。
+
+- [`.github/workflows/ci.yml`](../.github/workflows/ci.yml): `main` への push および Pull Request 時に全ワークスペースの型チェック（`npm run typecheck`）、単体・統合テスト（`npm test`）、Next.js 本番ビルド（`npm run build`）を自動検証します（シークレット不要）。
+- [`.github/workflows/db-migrate.yml`](../.github/workflows/db-migrate.yml): `packages/db/src/schema.ts` や `drizzle.config.ts` が変更されて `main` へマージされた際（または手動実行時）に `npm run db:push:ci` で Neon DB へスキーマ変更を自動反映します。
+  - 自動マイグレーションを有効にするには、GitHub リポジトリの **Settings > Secrets and variables > Actions** に `DATABASE_URL`（Neon の接続文字列）を登録してください（未登録の間は安全にスキップされます）。

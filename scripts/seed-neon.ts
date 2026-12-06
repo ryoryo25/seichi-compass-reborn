@@ -38,7 +38,7 @@ async function main() {
           title: s.title,
           lat: s.lat,
           lng: s.lng,
-          location: { x: s.lng, y: s.lat },
+          location: sql`ST_SetSRID(ST_MakePoint(${s.lng}, ${s.lat}), 4326)`,
           prefecture: s.prefecture,
           arrivalRadiusMeters: s.arrivalRadiusMeters,
         })),

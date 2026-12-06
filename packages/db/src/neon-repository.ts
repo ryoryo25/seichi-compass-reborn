@@ -570,7 +570,7 @@ export class NeonPostgisRepository implements SeichiRepository {
     const rows = await this.db
       .select({
         spot: spots,
-        distanceMeters: sql<number>`round(ST_Distance(${spots.location}::geography, ${pointGeog}))::int`,
+        distanceMeters: sql<number>`round(ST_Distance(ST_SetSRID(${spots.location}, 4326)::geography, ${pointGeog}))::int`,
       })
       .from(spots)
       .where(conditions.length > 0 ? and(...conditions) : undefined)
@@ -595,11 +595,11 @@ export class NeonPostgisRepository implements SeichiRepository {
     const rows = await this.db
       .select({
         spot: spots,
-        distanceMeters: sql<number>`round(ST_Distance(${spots.location}::geography, ${pointGeog}))::int`,
+        distanceMeters: sql<number>`round(ST_Distance(ST_SetSRID(${spots.location}, 4326)::geography, ${pointGeog}))::int`,
       })
       .from(spots)
-      .where(sql`ST_DWithin(${spots.location}::geography, ${pointGeog}, ${withinMeters})`)
-      .orderBy(sql`ST_Distance(${spots.location}::geography, ${pointGeog})`);
+      .where(sql`ST_DWithin(ST_SetSRID(${spots.location}, 4326)::geography, ${pointGeog}, ${withinMeters})`)
+      .orderBy(sql`ST_Distance(ST_SetSRID(${spots.location}, 4326)::geography, ${pointGeog})`);
 
     const hydrated = await this.hydrateSpotsWithEpisodes(rows.map((r) => r.spot));
     const distMap = new Map(rows.map((r) => [r.spot.id, r.distanceMeters]));
@@ -656,7 +656,7 @@ export class NeonPostgisRepository implements SeichiRepository {
       title: input.title.trim(),
       lat,
       lng,
-      location: { x: lng, y: lat },
+      location: sql`ST_SetSRID(ST_MakePoint(${lng}, ${lat}), 4326)`,
       prefecture: estimatePrefecture(lat, lng),
       arrivalRadiusMeters: input.arrivalRadiusMeters,
       createdBy: createdByUserId,
@@ -694,7 +694,7 @@ export class NeonPostgisRepository implements SeichiRepository {
         title: input.title?.trim() ?? existing.title,
         lat: nextLat,
         lng: nextLng,
-        location: { x: nextLng, y: nextLat },
+        location: sql`ST_SetSRID(ST_MakePoint(${nextLng}, ${nextLat}), 4326)`,
         prefecture: estimatePrefecture(nextLat, nextLng),
         arrivalRadiusMeters: input.arrivalRadiusMeters ?? existing.arrivalRadiusMeters,
       })
@@ -784,7 +784,7 @@ export class NeonPostgisRepository implements SeichiRepository {
           title: s.title,
           lat: s.lat,
           lng: s.lng,
-          location: { x: s.lng, y: s.lat },
+          location: sql`ST_SetSRID(ST_MakePoint(${s.lng}, ${s.lat}), 4326)`,
           prefecture: s.prefecture,
           arrivalRadiusMeters: s.arrivalRadiusMeters,
           createdBy: createdByUserId,

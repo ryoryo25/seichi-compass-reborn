@@ -171,3 +171,7 @@ npx expo run:android --device
 - [`.github/workflows/ci.yml`](../.github/workflows/ci.yml): `main` への push および Pull Request 時に全ワークスペースの型チェック（`npm run typecheck`）、単体・統合テスト（`npm test`）、Next.js 本番ビルド（`npm run build`）を自動検証します（シークレット不要）。
 - [`.github/workflows/db-migrate.yml`](../.github/workflows/db-migrate.yml): `packages/db/src/schema.ts` や `drizzle.config.ts` が変更されて `main` へマージされた際（または手動実行時）に `npm run db:push:ci` で Neon DB へスキーマ変更を自動反映します。
   - 自動マイグレーションを有効にするには、GitHub リポジトリの **Settings > Secrets and variables > Actions** に `DATABASE_URL`（Neon の接続文字列）を登録してください（未登録の間は安全にスキップされます）。
+- [`.github/workflows/mobile-release.yml`](../.github/workflows/mobile-release.yml): `apps/mobile/**` または `packages/shared/**` の変更を `main` にマージすると `eas update --branch preview` で OTA 更新を配信し、GitHub Release 公開時（または手動実行時）に `eas build` を自動起動します。
+  - 自動配信を有効にするには、Expo の Access Token を作成し、GitHub Actions Secrets に `EXPO_TOKEN` を登録してください（未登録の間は安全にスキップされます）。
+- **Vercel の push 自動デプロイ連携**:
+  - GitHub 側の Vercel GitHub App 設定（または Vercel プロジェクトの **Settings > Git**）で本リポジトリへのアクセスを許可すると、`main` push 時の本番デプロイおよび PR ごとの Preview 環境作成が自動化されます。

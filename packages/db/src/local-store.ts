@@ -177,6 +177,16 @@ export interface R2S3Config {
   bucketName: string;
 }
 
+export interface S3CompatibleStorageConfig {
+  endpoint: string;
+  region: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  bucketName: string;
+}
+
+export type AlbumStorageS3Options = Partial<R2S3Config & S3CompatibleStorageConfig>;
+
 function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, '0'))
@@ -212,13 +222,32 @@ async function hmacSha256(
 }
 
 /**
- * Vercel / Node.js 環境から Cloudflare R2 S3互換APIへ接続するストレージ実装（AWS SigV4 署名・外部SDK依存なし）
+ * Vercel / Node.js 環境から Neon Object Storage や Cloudflare R2 等の S3 互換 API へ接続するストレージ実装（AWS SigV4 署名・外部SDK依存なし）
  */
-export class CloudflareR2S3AlbumStorage implements PrivateAlbumStorage {
-  private readonly cfg: R2S3Config;
+export class S3CompatibleAlbumStorage implements PrivateAlbumStorage {
+  private readonly endpointUrl: URL;
+  private readonly basePath: string;
+  private readonly region: string;
+  private readonly accessKeyId: string;
+  private readonly secretAccessKey: string;
+  private readonly bucketName: string;
 
-  constructor(cfg: R2S3Config) {
-    this.cfg = cfg;
+  constructor(cfg: R2S3Config | S3CompatibleStorageConfig) {
+    if ('endpoint' in cfg && cfg.endpoint) {
+      this.endpointUrl = new URL(cfg.endpoint);
+      this.region = cfg.region || 'auto';
+    } else if ('accountId' in cfg && cfg.accountId) {
+      this.endpointUrl = new URL(
+        `https://${cfg.accountId}.r2.cloudflarestorage.com`,
+      );
+      this.region = 'auto';
+    } else {
+      throw new Error('S3 endpoint or R2 accountId is required');
+    }
+    this.basePath = this.endpointUrl.pathname.replace(/\/$/, '');
+    this.accessKeyId = cfg.accessKeyId;
+    this.secretAccessKey = cfg.secretAccessKey;
+    this.bucketName = cfg.bucketName;
   }
 
   private async signedFetch(
@@ -227,18 +256,18 @@ export class CloudflareR2S3AlbumStorage implements PrivateAlbumStorage {
     body?: Uint8Array,
     contentType?: string,
   ): Promise<Response> {
-    const host = `${this.cfg.accountId}.r2.cloudflarestorage.com`;
+    const host = this.endpointUrl.host;
     const encodedKey = objectKey
       .split('/')
       .map((seg) => encodeURIComponent(seg))
       .join('/');
-    const canonicalUri = `/${encodeURIComponent(this.cfg.bucketName)}/${encodedKey}`;
-    const url = `https://${host}${canonicalUri}`;
+    const canonicalUri = `${this.basePath}/${encodeURIComponent(this.bucketName)}/${encodedKey}`;
+    const url = `${this.endpointUrl.origin}${canonicalUri}`;
 
     const now = new Date();
     const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
     const dateStamp = amzDate.slice(0, 8);
-    const region = 'auto';
+    const region = this.region;
     const service = 's3';
 
     const payloadHash = await sha256Hex(body ?? '');
@@ -275,7 +304,7 @@ export class CloudflareR2S3AlbumStorage implements PrivateAlbumStorage {
     ].join('\n');
 
     const kDate = await hmacSha256(
-      `AWS4${this.cfg.secretAccessKey}`,
+      `AWS4${this.secretAccessKey}`,
       dateStamp,
     );
     const kRegion = await hmacSha256(kDate, region);
@@ -283,7 +312,7 @@ export class CloudflareR2S3AlbumStorage implements PrivateAlbumStorage {
     const kSigning = await hmacSha256(kService, 'aws4_request');
     const signature = bytesToHex(await hmacSha256(kSigning, stringToSign));
 
-    const authorization = `AWS4-HMAC-SHA256 Credential=${this.cfg.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+    const authorization = `AWS4-HMAC-SHA256 Credential=${this.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
 
     return fetch(url, {
       method,
@@ -303,7 +332,7 @@ export class CloudflareR2S3AlbumStorage implements PrivateAlbumStorage {
   ): Promise<void> {
     const res = await this.signedFetch('PUT', key, bytes, contentType);
     if (!res.ok) {
-      throw new Error(`R2 S3 PUT failed with status ${res.status}`);
+      throw new Error(`S3 PUT failed with status ${res.status}`);
     }
   }
 
@@ -311,7 +340,7 @@ export class CloudflareR2S3AlbumStorage implements PrivateAlbumStorage {
     const res = await this.signedFetch('GET', key);
     if (res.status === 404) return null;
     if (!res.ok) {
-      throw new Error(`R2 S3 GET failed with status ${res.status}`);
+      throw new Error(`S3 GET failed with status ${res.status}`);
     }
     const ab = await res.arrayBuffer();
     return {
@@ -324,6 +353,9 @@ export class CloudflareR2S3AlbumStorage implements PrivateAlbumStorage {
     await this.signedFetch('DELETE', key).catch(() => {});
   }
 }
+
+/** 後方互換エイリアス（Cloudflare R2 / 汎用 S3 互換ストレージ共用） */
+export const CloudflareR2S3AlbumStorage = S3CompatibleAlbumStorage;
 
 export class LocalPersistenceRepository implements SeichiRepository {
   private spots: Spot[] | null = null;
@@ -1138,38 +1170,73 @@ export function resolveRepository(databaseUrl?: string): SeichiRepository {
 
 export function resolveAlbumStorage(
   r2Bucket?: R2LikeBucket,
-  r2S3Config?: Partial<R2S3Config>,
+  s3Config?: AlbumStorageS3Options,
 ): PrivateAlbumStorage {
   if (r2Bucket) {
     return new CloudflareR2AlbumStorage(r2Bucket);
   }
+
+  const endpoint =
+    s3Config?.endpoint ??
+    (typeof process !== 'undefined'
+      ? process.env?.AWS_ENDPOINT_URL_S3
+      : undefined);
+  const s3AccessKeyId =
+    s3Config?.accessKeyId ??
+    (typeof process !== 'undefined' ? process.env?.AWS_ACCESS_KEY_ID : undefined);
+  const s3SecretAccessKey =
+    s3Config?.secretAccessKey ??
+    (typeof process !== 'undefined'
+      ? process.env?.AWS_SECRET_ACCESS_KEY
+      : undefined);
+  const s3Region =
+    s3Config?.region ??
+    (typeof process !== 'undefined' ? process.env?.AWS_REGION : undefined) ??
+    'ap-southeast-1';
+  const s3BucketName =
+    s3Config?.bucketName ??
+    (typeof process !== 'undefined'
+      ? process.env?.ALBUM_BUCKET_NAME
+      : undefined) ??
+    'seichi-compass-album';
+
+  if (endpoint && s3AccessKeyId && s3SecretAccessKey && s3BucketName) {
+    return new S3CompatibleAlbumStorage({
+      endpoint: endpoint.trim(),
+      region: s3Region.trim(),
+      accessKeyId: s3AccessKeyId.trim(),
+      secretAccessKey: s3SecretAccessKey.trim(),
+      bucketName: s3BucketName.trim(),
+    });
+  }
+
   const accountId =
-    r2S3Config?.accountId ??
+    s3Config?.accountId ??
     (typeof process !== 'undefined' ? process.env?.R2_ACCOUNT_ID : undefined);
-  const accessKeyId =
-    r2S3Config?.accessKeyId ??
+  const r2AccessKeyId =
+    s3Config?.accessKeyId ??
     (typeof process !== 'undefined' ? process.env?.R2_ACCESS_KEY_ID : undefined);
-  const secretAccessKey =
-    r2S3Config?.secretAccessKey ??
+  const r2SecretAccessKey =
+    s3Config?.secretAccessKey ??
     (typeof process !== 'undefined'
       ? process.env?.R2_SECRET_ACCESS_KEY
       : undefined);
-  const bucketName =
-    r2S3Config?.bucketName ??
+  const r2BucketName =
+    s3Config?.bucketName ??
     (typeof process !== 'undefined' ? process.env?.R2_BUCKET_NAME : undefined);
 
-  if (accountId && accessKeyId && secretAccessKey && bucketName) {
-    return new CloudflareR2S3AlbumStorage({
+  if (accountId && r2AccessKeyId && r2SecretAccessKey && r2BucketName) {
+    return new S3CompatibleAlbumStorage({
       accountId: accountId.trim(),
-      accessKeyId: accessKeyId.trim(),
-      secretAccessKey: secretAccessKey.trim(),
-      bucketName: bucketName.trim(),
+      accessKeyId: r2AccessKeyId.trim(),
+      secretAccessKey: r2SecretAccessKey.trim(),
+      bucketName: r2BucketName.trim(),
     });
   }
 
   if (isLiveProductionRuntime()) {
     throw new Error(
-      '本番環境で非公開アルバム写真を使用するには Cloudflare R2 バインディング (ALBUM_BUCKET) または R2 S3 環境変数 (R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_BUCKET_NAME) の設定が必要です',
+      '本番環境で非公開アルバム写真を使用するには Neon Object Storage (AWS_ENDPOINT_URL_S3 / AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / ALBUM_BUCKET_NAME)、Cloudflare R2 バインディング (ALBUM_BUCKET)、または R2 S3 環境変数の設定が必要です',
     );
   }
 

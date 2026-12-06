@@ -54,6 +54,11 @@ export interface ApiBindings {
   ALLOW_DEV_ROLE_SWITCH?: string;
   ENABLE_DEMO_SIMULATOR?: string;
   ALBUM_BUCKET?: R2LikeBucket;
+  AWS_ENDPOINT_URL_S3?: string;
+  AWS_REGION?: string;
+  AWS_ACCESS_KEY_ID?: string;
+  AWS_SECRET_ACCESS_KEY?: string;
+  ALBUM_BUCKET_NAME?: string;
   R2_ACCOUNT_ID?: string;
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
@@ -422,10 +427,18 @@ export function createApiApp() {
     resolveRepository(getEnvValue(env, 'DATABASE_URL'));
   const getAlbum = (env?: ApiBindings) =>
     resolveAlbumStorage(getEnvValue(env, 'ALBUM_BUCKET'), {
+      endpoint: getEnvValue(env, 'AWS_ENDPOINT_URL_S3'),
+      region: getEnvValue(env, 'AWS_REGION'),
+      bucketName:
+        getEnvValue(env, 'ALBUM_BUCKET_NAME') ??
+        getEnvValue(env, 'R2_BUCKET_NAME'),
       accountId: getEnvValue(env, 'R2_ACCOUNT_ID'),
-      accessKeyId: getEnvValue(env, 'R2_ACCESS_KEY_ID'),
-      secretAccessKey: getEnvValue(env, 'R2_SECRET_ACCESS_KEY'),
-      bucketName: getEnvValue(env, 'R2_BUCKET_NAME'),
+      accessKeyId:
+        getEnvValue(env, 'AWS_ACCESS_KEY_ID') ??
+        getEnvValue(env, 'R2_ACCESS_KEY_ID'),
+      secretAccessKey:
+        getEnvValue(env, 'AWS_SECRET_ACCESS_KEY') ??
+        getEnvValue(env, 'R2_SECRET_ACCESS_KEY'),
     });
 
   const resolveCurrentUser = async (
@@ -470,9 +483,18 @@ export function createApiApp() {
           members: HINATAZAKA_MEMBERS,
           storageMode: dbUrl ? 'neon_postgis' : 'local_persistence',
           oauthProviders: {
-            twitter: Boolean(getEnvValue(c.env, 'TWITTER_CLIENT_ID')),
-            google: Boolean(getEnvValue(c.env, 'GOOGLE_CLIENT_ID')),
-            apple: Boolean(getEnvValue(c.env, 'APPLE_CLIENT_ID')),
+            twitter: Boolean(
+              getEnvValue(c.env, 'TWITTER_CLIENT_ID') &&
+                getEnvValue(c.env, 'TWITTER_CLIENT_SECRET'),
+            ),
+            google: Boolean(
+              getEnvValue(c.env, 'GOOGLE_CLIENT_ID') &&
+                getEnvValue(c.env, 'GOOGLE_CLIENT_SECRET'),
+            ),
+            apple: Boolean(
+              getEnvValue(c.env, 'APPLE_CLIENT_ID') &&
+                getEnvValue(c.env, 'APPLE_CLIENT_SECRET'),
+            ),
           },
           allowDevRoleSwitch: isDevFeatureEnabled(c.env, 'ALLOW_DEV_ROLE_SWITCH'),
           enableDemoSimulator: isDevFeatureEnabled(c.env, 'ENABLE_DEMO_SIMULATOR'),
@@ -611,15 +633,9 @@ export function createApiApp() {
         }
 
         const currentGuestToken = getCookie(c, SESSION_COOKIE_NAME);
-        if (currentGuestToken) {
-          setCookie(c, OAUTH_GUEST_COOKIE_NAME, currentGuestToken, {
-            httpOnly: true,
-            sameSite: 'Lax',
-            secure: isSecureRequest(c),
-            path: '/',
-            maxAge: 60 * 10,
-          });
-        }
+        const guestCookieHeader = currentGuestToken
+          ? `${OAUTH_GUEST_COOKIE_NAME}=${encodeURIComponent(currentGuestToken)}; Path=/; Max-Age=600; HttpOnly; SameSite=Lax${isSecureRequest(c) ? '; Secure' : ''}`
+          : null;
 
         const socialRes = await auth.api.signInSocial({
           body: {
@@ -630,15 +646,28 @@ export function createApiApp() {
           asResponse: true,
         });
 
-        // Better Auth の state Cookie 等を維持したまま認可画面へ 302 リダイレクト
+        // Better Auth の state Cookie とゲスト引き継ぎ Cookie の両方を維持したまま認可画面へ 302 リダイレクト
         const bodyData = (await socialRes
           .clone()
           .json()
           .catch(() => null)) as { url?: string } | null;
         if (bodyData?.url) {
           const headers = new Headers(socialRes.headers);
+          headers.delete('content-length');
+          headers.delete('content-type');
+          if (guestCookieHeader) {
+            headers.append('Set-Cookie', guestCookieHeader);
+          }
           headers.set('Location', bodyData.url);
           return new Response(null, { status: 302, headers });
+        }
+        if (guestCookieHeader) {
+          const headers = new Headers(socialRes.headers);
+          headers.append('Set-Cookie', guestCookieHeader);
+          return new Response(socialRes.body, {
+            status: socialRes.status,
+            headers,
+          });
         }
         return socialRes;
       })
@@ -656,7 +685,6 @@ export function createApiApp() {
         }
 
         const repo = getRepo(c.env);
-        const album = getAlbum(c.env);
         const guestToken = getCookie(c, OAUTH_GUEST_COOKIE_NAME);
         if (guestToken) {
           const guestUser = await repo.getUserBySessionToken(guestToken);
@@ -665,8 +693,11 @@ export function createApiApp() {
               guestUser.id,
               baSession.user.id,
             );
-            for (const key of r2KeysToDelete) {
-              await album.deletePhoto(key).catch(() => {});
+            if (r2KeysToDelete.length > 0) {
+              const album = getAlbum(c.env);
+              for (const key of r2KeysToDelete) {
+                await album.deletePhoto(key).catch(() => {});
+              }
             }
           }
           deleteCookie(c, OAUTH_GUEST_COOKIE_NAME, { path: '/' });

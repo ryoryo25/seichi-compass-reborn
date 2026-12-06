@@ -112,6 +112,11 @@ Expo Go を使わず、スマホのホーム画面に「聖地コンパス」の
    eas login
    ```
 3. [`apps/mobile/eas.json`](../apps/mobile/eas.json) 内の `EXPO_PUBLIC_API_URL` と `EXPO_PUBLIC_WEB_ORIGIN` を、手順 4 で公開した本番ドメインに書き換えます。
+4. Android 単体ビルドでは `react-native-maps` 用に Google Maps API キー（Google Cloud Console で **Maps SDK for Android** を有効化し、パッケージ名 `jp.seichicompass.reborn`＋EAS の SHA-1 で制限したもの）が必要です。EAS の環境変数として登録してください（[`apps/mobile/app.config.js`](../apps/mobile/app.config.js) が自動で読み込みます）：
+   ```bash
+   cd apps/mobile
+   eas env:create --name GOOGLE_MAPS_ANDROID_API_KEY --value "発行したAPIキー" --environment preview --visibility sensitive
+   ```
 
 ### 方法①：Android スマホに直接インストールできる `.apk` を作る（ストア審査不要・無料）
 自分や友人の Android スマホに QR コード経由ですぐにインストールできる単体アプリを作成します。

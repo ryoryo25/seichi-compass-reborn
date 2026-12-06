@@ -1,0 +1,47 @@
+name: DB Migrate (Neon)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - packages/db/src/schema.ts
+      - packages/db/drizzle.config.ts
+      - scripts/enable-postgis.ts
+  workflow_dispatch:
+
+concurrency:
+  group: db-migrate-production
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Check DATABASE_URL secret
+        id: check_secret
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "DATABASE_URL secret is not set yet; skipping migration."
+            echo "has_secret=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_secret=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install dependencies
+        if: steps.check_secret.outputs.has_secret == 'true'
+        run: npm ci
+
+      - name: Push Drizzle schema to Neon PostgreSQL
+        if: steps.check_secret.outputs.has_secret == 'true'
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: npm run db:push:ci

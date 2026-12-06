@@ -5,6 +5,7 @@ node_modules/
 .next/
 .expo/
 .wrangler/
+.vercel/
 out/
 dist/
 build/
@@ -19,6 +20,7 @@ data/*.kmz
 .env
 .env.*
 !.env.example
+.neon
 
 # OS / IDE
 .DS_Store

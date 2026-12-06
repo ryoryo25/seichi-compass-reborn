@@ -13,7 +13,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "db:generate": "drizzle-kit generate",
-    "db:push": "drizzle-kit push"
+    "db:push": "drizzle-kit push",
+    "db:push:ci": "drizzle-kit push --force"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.0.0",

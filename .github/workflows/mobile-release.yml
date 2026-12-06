@@ -1,0 +1,103 @@
+name: Mobile CD (EAS)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/mobile/**
+      - packages/shared/**
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: EAS CD action to run
+        required: true
+        default: ota-preview
+        type: choice
+        options:
+          - ota-preview
+          - ota-production
+          - build-android-preview
+          - build-android-production
+          - build-ios-production
+
+concurrency:
+  group: mobile-cd-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  eas-cd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Check EXPO_TOKEN secret
+        id: check_secret
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          if [ -z "$EXPO_TOKEN" ]; then
+            echo "EXPO_TOKEN secret is not set yet; skipping EAS CD."
+            echo "has_secret=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_secret=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup EAS CLI
+        if: steps.check_secret.outputs.has_secret == 'true'
+        uses: expo/expo-github-action@v8
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Install dependencies
+        if: steps.check_secret.outputs.has_secret == 'true'
+        run: npm ci
+
+      - name: Publish OTA Update (preview)
+        if: >-
+          steps.check_secret.outputs.has_secret == 'true' &&
+          (github.event_name == 'push' ||
+          (github.event_name == 'workflow_dispatch' && inputs.action == 'ota-preview'))
+        working-directory: apps/mobile
+        env:
+          COMMIT_MSG: ${{ github.event.head_commit.message || 'Manual OTA update (preview)' }}
+        run: eas update --branch preview --non-interactive --message "$COMMIT_MSG"
+
+      - name: Publish OTA Update (production)
+        if: >-
+          steps.check_secret.outputs.has_secret == 'true' &&
+          github.event_name == 'workflow_dispatch' &&
+          inputs.action == 'ota-production'
+        working-directory: apps/mobile
+        run: eas update --branch production --non-interactive --message "Manual OTA update (production)"
+
+      - name: Trigger EAS Android Preview APK Build
+        if: >-
+          steps.check_secret.outputs.has_secret == 'true' &&
+          (github.event_name == 'release' ||
+          (github.event_name == 'workflow_dispatch' && inputs.action == 'build-android-preview'))
+        working-directory: apps/mobile
+        run: eas build --platform android --profile preview --non-interactive --no-wait
+
+      - name: Trigger EAS Android Production Build
+        if: >-
+          steps.check_secret.outputs.has_secret == 'true' &&
+          github.event_name == 'workflow_dispatch' &&
+          inputs.action == 'build-android-production'
+        working-directory: apps/mobile
+        run: eas build --platform android --profile production --non-interactive --no-wait
+
+      - name: Trigger EAS iOS Production Build
+        if: >-
+          steps.check_secret.outputs.has_secret == 'true' &&
+          github.event_name == 'workflow_dispatch' &&
+          inputs.action == 'build-ios-production'
+        working-directory: apps/mobile
+        run: eas build --platform ios --profile production --non-interactive --no-wait

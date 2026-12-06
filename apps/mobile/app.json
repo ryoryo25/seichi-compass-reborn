@@ -18,6 +18,8 @@
         "NSPhotoLibraryUsageDescription": "聖地巡礼の記念写真を自分専用の非公開アルバムに保存するために使用します。",
         "UIBackgroundModes": [
           "location",
+          "fetch",
+          "location",
           "fetch"
         ]
       }
@@ -25,15 +27,11 @@
     "android": {
       "package": "jp.seichicompass.reborn",
       "permissions": [
-        "android.permission.ACCESS_COARSE_LOCATION",
-        "android.permission.ACCESS_FINE_LOCATION",
-        "android.permission.ACCESS_BACKGROUND_LOCATION",
-        "android.permission.VIBRATE",
-        "android.permission.RECEIVE_BOOT_COMPLETED",
-        "android.permission.FOREGROUND_SERVICE",
-        "android.permission.FOREGROUND_SERVICE_LOCATION",
-        "android.permission.POST_NOTIFICATIONS",
-        "android.permission.RECORD_AUDIO"
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION",
+        "ACCESS_BACKGROUND_LOCATION",
+        "VIBRATE",
+        "RECEIVE_BOOT_COMPLETED"
       ],
       "intentFilters": [
         {
@@ -96,6 +94,12 @@
         "projectId": "c8132ac3-8f2e-4858-b7a9-f2bb2640cb1a"
       }
     },
-    "owner": "ry_tom"
+    "owner": "ry_tom",
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/c8132ac3-8f2e-4858-b7a9-f2bb2640cb1a"
+    }
   }
 }

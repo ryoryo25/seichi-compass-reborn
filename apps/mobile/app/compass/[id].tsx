@@ -398,7 +398,7 @@ export default function NativeCompassScreen() {
 
   const handleShareX = () => {
     const shareBaseUrl =
-      process.env.EXPO_PUBLIC_WEB_ORIGIN ?? 'https://seichi-compass.example.com';
+      process.env.EXPO_PUBLIC_WEB_ORIGIN ?? 'https://seichi-compass-reborn.vercel.app';
     const maskedHint = summary?.displayTitle ?? '？？？';
     const text =
       visitRecord?.status === 'visited'

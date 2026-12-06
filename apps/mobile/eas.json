@@ -14,15 +14,15 @@
         "buildType": "apk"
       },
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://seichi-compass.example.com/api",
-        "EXPO_PUBLIC_WEB_ORIGIN": "https://seichi-compass.example.com"
+        "EXPO_PUBLIC_API_URL": "https://seichi-compass-reborn.vercel.app/api",
+        "EXPO_PUBLIC_WEB_ORIGIN": "https://seichi-compass-reborn.vercel.app"
       }
     },
     "production": {
       "autoIncrement": true,
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://seichi-compass.example.com/api",
-        "EXPO_PUBLIC_WEB_ORIGIN": "https://seichi-compass.example.com"
+        "EXPO_PUBLIC_API_URL": "https://seichi-compass-reborn.vercel.app/api",
+        "EXPO_PUBLIC_WEB_ORIGIN": "https://seichi-compass-reborn.vercel.app"
       }
     }
   },

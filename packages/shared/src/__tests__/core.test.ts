@@ -5,6 +5,7 @@ import {
   estimatePrefecture,
   extractMembersFromText,
   getBlurredRadarPoint,
+  getCompassProximityTier,
   haversineDistanceMeters,
   maskSpotTitle,
   mergeCandidatesIntoSpots,
@@ -137,5 +138,46 @@ describe('Geodesic math & member/KML/CSV extraction', () => {
     const csvParsed = parseCsvToCandidates(csv);
     assert.equal(csvParsed.length, 1);
     assert.ok(csvParsed[0]?.members.includes('佐々木美玲'));
+  });
+
+  it('assigns tightened arrival radii (40/70/120m) and computes compass proximity tiers', () => {
+    const radiusMerged = mergeCandidatesIntoSpots([
+      {
+        title: '渋谷カフェ',
+        lat: 35.661,
+        lng: 139.701,
+        mediaCategory: 'youtube',
+        description: 'テスト',
+        members: [],
+        hashtags: [],
+      },
+      {
+        title: '晴海橋公園',
+        lat: 35.6528,
+        lng: 139.7918,
+        mediaCategory: 'mv',
+        description: 'テスト',
+        members: [],
+        hashtags: [],
+      },
+      {
+        title: '東京ドーム',
+        lat: 35.7056,
+        lng: 139.7519,
+        mediaCategory: 'live_stage',
+        description: 'テスト',
+        members: [],
+        hashtags: [],
+      },
+    ]);
+    assert.equal(radiusMerged.spots[0]?.arrivalRadiusMeters, 40);
+    assert.equal(radiusMerged.spots[1]?.arrivalRadiusMeters, 70);
+    assert.equal(radiusMerged.spots[2]?.arrivalRadiusMeters, 120);
+
+    assert.equal(getCompassProximityTier(35, 40).tier, 'arrived');
+    assert.equal(getCompassProximityTier(40, 40).signalStrength, 4);
+    assert.equal(getCompassProximityTier(90, 40).tier, 'hot');
+    assert.equal(getCompassProximityTier(250, 40).tier, 'warm');
+    assert.equal(getCompassProximityTier(600, 40).tier, 'far');
   });
 });

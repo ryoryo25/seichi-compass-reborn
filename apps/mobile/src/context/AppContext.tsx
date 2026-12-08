@@ -2,11 +2,15 @@ import {
   type AuthUser,
   type ExplorerSettings,
   ExplorerSettingsSchema,
+  haversineDistanceMeters,
   type MaskedSpotSummary,
   type MediaCategory,
   type VisitRecord,
 } from '@seichi/shared';
+import * as Linking from 'expo-linking';
 import * as Location from 'expo-location';
+import * as SecureStore from 'expo-secure-store';
+import * as WebBrowser from 'expo-web-browser';
 import type React from 'react';
 import {
   createContext,
@@ -16,11 +20,56 @@ import {
   useRef,
   useState,
 } from 'react';
-import { type ApiMetaResponse, mobileApi } from '../api/client.ts';
+import {
+  type ApiMetaResponse,
+  getStoredSessionToken,
+  mobileApi,
+  saveSessionToken,
+} from '../api/client.ts';
 import { syncBackgroundProximityMonitoring } from '../services/geofencing.ts';
+
+WebBrowser.maybeCompleteAuthSession();
 
 // 初期位置デフォルト: 東京駅周辺（GPS未許可時フォールバック）
 const DEFAULT_COORDS = { lat: 35.681236, lng: 139.767125 };
+const FOREGROUND_NOTIFY_COOLDOWN_MS = 30 * 60 * 1000;
+const PENDING_OAUTH_GUEST_KEY = 'seichi_pending_oauth_guest_v1';
+
+function extractOAuthResultFromUrl(url: string): {
+  sessionToken?: string;
+  error?: string;
+} {
+  const hashIdx = url.indexOf('#');
+  const queryIdx = url.indexOf('?');
+  const fragmentStr = hashIdx >= 0 ? url.slice(hashIdx + 1) : '';
+  const queryStr =
+    queryIdx >= 0
+      ? url.slice(queryIdx + 1, hashIdx >= 0 ? hashIdx : undefined)
+      : '';
+  const params = new URLSearchParams(fragmentStr || queryStr);
+  return {
+    sessionToken: params.get('sessionToken') ?? undefined,
+    error: params.get('error') ?? undefined,
+  };
+}
+
+function mapOAuthErrorToJapanese(code?: string): string {
+  if (!code) return 'ログイン処理を完了できませんでした。もう一度お試しください。';
+  if (code === 'access_denied') return 'ログインがキャンセルされました。';
+  if (code === 'account_not_linked') {
+    return '既存アカウントとの連携処理に失敗しました。しばらく経ってから再度お試しください。';
+  }
+  if (code === 'oauth_unconfigured') {
+    return '現在この環境では外部ログインが設定されていません。';
+  }
+  return 'ログインに失敗しました。通信環境をご確認のうえ再度お試しください。';
+}
+
+export interface OAuthActionResult {
+  ok: boolean;
+  cancelled?: boolean;
+  error?: string;
+}
 
 interface AppContextValue {
   meta: ApiMetaResponse | null;
@@ -35,22 +84,32 @@ interface AppContextValue {
   setSelectedMember: (m: string) => void;
   selectedMedia: MediaCategory | '';
   setSelectedMedia: (c: MediaCategory | '') => void;
+  selectedPrefecture: string;
+  setSelectedPrefecture: (p: string) => void;
+  onlyUnvisited: boolean;
+  setOnlyUnvisited: (v: boolean) => void;
   tagQuery: string;
   setTagQuery: (q: string) => void;
   pendingSharedUrl: string | null;
   setPendingSharedUrl: (url: string | null) => void;
   geofenceStatusText: string;
+  nearbySummary: { count: number; nearest: MaskedSpotSummary } | null;
+  dismissNearbyBanner: () => void;
   refreshGpsLocation: () => Promise<void>;
   setSimulatedCoords: (lat: number, lng: number) => void;
   refreshSpots: () => Promise<void>;
   reloadSession: () => Promise<void>;
   updateSettings: (next: ExplorerSettings) => Promise<void>;
-  signUp: (payload: {
-    email: string;
-    password: string;
-    name: string;
-  }) => Promise<void>;
-  signIn: (payload: { email: string; password: string }) => Promise<void>;
+  requestPermissionsAndSyncNotification: (
+    nextSettings: ExplorerSettings,
+  ) => Promise<void>;
+  signInWithOAuth: (
+    provider: 'google' | 'twitter' | 'apple',
+  ) => Promise<OAuthActionResult>;
+  handleOAuthCallbackUrl: (
+    url: string,
+    options?: { fromDeepLink?: boolean },
+  ) => Promise<{ ok: boolean; error?: string; suppressedAlert?: boolean }>;
   signOut: () => Promise<void>;
 }
 
@@ -69,12 +128,36 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [loadingSpots, setLoadingSpots] = useState(true);
   const [selectedMember, setSelectedMember] = useState('');
   const [selectedMedia, setSelectedMedia] = useState<MediaCategory | ''>('');
+  const [selectedPrefecture, setSelectedPrefecture] = useState('');
+  const [onlyUnvisited, setOnlyUnvisited] = useState(false);
   const [tagQuery, setTagQuery] = useState('');
   const [debouncedTagQuery, setDebouncedTagQuery] = useState('');
   const [pendingSharedUrl, setPendingSharedUrl] = useState<string | null>(null);
   const [geofenceStatusText, setGeofenceStatusText] = useState('未起動');
+  const [nearbySummary, setNearbySummary] = useState<{
+    count: number;
+    nearest: MaskedSpotSummary;
+  } | null>(null);
 
   const initializedRef = useRef(false);
+  const lastForegroundNotifyTsRef = useRef(0);
+  const notifiedSpotTsRef = useRef<Record<string, number>>({});
+  const lastGeofenceSyncRef = useRef<{
+    lat: number;
+    lng: number;
+    settingsKey: string;
+  } | null>(null);
+  const oauthSessionInProgressRef = useRef(false);
+  const recentlyHandledOAuthUrlsRef = useRef<
+    Map<string, { result: { ok: boolean; error?: string }; ts: number }>
+  >(new Map());
+  const activeSessionDeepLinkRef = useRef<
+    Promise<{ ok: boolean; error?: string }> | null
+  >(null);
+  const inFlightOAuthCallbackRef = useRef<{
+    url: string;
+    promise: Promise<{ ok: boolean; error?: string }>;
+  } | null>(null);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -124,6 +207,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             ? settings.notificationMembers
             : undefined,
         mediaCategory: selectedMedia || undefined,
+        prefecture: selectedPrefecture || undefined,
         tagQuery: debouncedTagQuery || undefined,
         limit: 250,
         maskLevel: settings.maskLevel,
@@ -141,6 +225,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     coords.lng,
     selectedMember,
     selectedMedia,
+    selectedPrefecture,
     debouncedTagQuery,
     settings.maskLevel,
     settings.tagVisibility,
@@ -166,59 +251,270 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     void refreshSpots();
   }, [refreshSpots]);
 
-  // バックグラウンド近接通知（OSジオフェンス / お出かけ中モード）同期
+  // フォアグラウンド近接バナー（実GPS確定後のみ実行し、初期座標誤爆や30分クールダウン消費を防ぐ）
   useEffect(() => {
-    if (spots.length === 0 && settings.notificationMode !== 'off') return;
-    void syncBackgroundProximityMonitoring({
-      settings,
-      userLat: coords.lat,
-      userLng: coords.lng,
-      spots,
-    }).then((res) => {
-      if (settings.notificationMode === 'off') {
+    if (!usingRealGps || settings.notificationMode === 'off' || spots.length === 0) {
+      return;
+    }
+    const now = Date.now();
+    if (now - lastForegroundNotifyTsRef.current < FOREGROUND_NOTIFY_COOLDOWN_MS) {
+      return;
+    }
+    const cooldownMs = settings.notificationCooldownHours * 3600 * 1000;
+    const candidates = spots.filter((s) => {
+      if (s.visitStatus !== 'unvisited') return false;
+      if (s.distanceMeters > settings.notificationRadiusMeters) return false;
+      const lastNotified = notifiedSpotTsRef.current[s.id] ?? 0;
+      if (now - lastNotified < cooldownMs) return false;
+      return s.matchesNotificationMembers !== false;
+    });
+
+    if (candidates.length > 0) {
+      lastForegroundNotifyTsRef.current = now;
+      for (const c of candidates) {
+        notifiedSpotTsRef.current[c.id] = now;
+      }
+      setNearbySummary({ count: candidates.length, nearest: candidates[0]! });
+    }
+  }, [
+    usingRealGps,
+    spots,
+    settings.notificationMode,
+    settings.notificationRadiusMeters,
+    settings.notificationCooldownHours,
+    settings.notificationMembers,
+  ]);
+
+  const dismissNearbyBanner = useCallback(() => {
+    setNearbySummary(null);
+  }, []);
+
+  const applyGeofenceResultStatus = useCallback(
+    (mode: ExplorerSettings['notificationMode'], res: { active: boolean; reason?: string }) => {
+      if (mode === 'off') {
         setGeofenceStatusText('OFF');
       } else if (res.active) {
         setGeofenceStatusText(
-          settings.notificationMode === 'power_save'
-            ? '省電力ジオフェンス稼働中'
-            : 'お出かけ中モード稼働中',
+          mode === 'power_save' ? '省電力エリア通知稼働中' : 'お出かけ中モード稼働中',
         );
       } else {
         setGeofenceStatusText(res.reason ?? '待機中');
       }
-    });
-  }, [settings, coords.lat, coords.lng, spots]);
-
-  const updateSettings = useCallback(async (next: ExplorerSettings) => {
-    setSettings(next);
-    const res = await mobileApi.updateSettings(next);
-    setUser(res.user);
-  }, []);
-
-  const signUp = useCallback(
-    async (payload: { email: string; password: string; name: string }) => {
-      const res = await mobileApi.signUpEmail(payload);
-      setUser(res.user);
-      setVisits(res.visits);
-      setSettings(res.user.settings);
     },
     [],
   );
 
-  const signIn = useCallback(
-    async (payload: { email: string; password: string }) => {
-      const res = await mobileApi.signInEmail(payload);
-      setUser(res.user);
-      setVisits(res.visits);
-      setSettings(res.user.settings);
+  // バックグラウンド近接通知同期（UIフィルタ配列には依存させず、実GPS取得後かつ500m以上移動または設定変更時のみ同期）
+  useEffect(() => {
+    if (settings.notificationMode !== 'off' && !usingRealGps) {
+      return;
+    }
+
+    const settingsKey = JSON.stringify({
+      mode: settings.notificationMode,
+      radius: settings.notificationRadiusMeters,
+      cooldown: settings.notificationCooldownHours,
+      members: settings.notificationMembers,
+      mask: settings.maskLevel,
+      tags: settings.tagVisibility,
+    });
+
+    const prev = lastGeofenceSyncRef.current;
+    if (
+      prev &&
+      prev.settingsKey === settingsKey &&
+      (settings.notificationMode === 'off' ||
+        haversineDistanceMeters(prev.lat, prev.lng, coords.lat, coords.lng) < 500)
+    ) {
+      return;
+    }
+
+    lastGeofenceSyncRef.current = {
+      lat: coords.lat,
+      lng: coords.lng,
+      settingsKey,
+    };
+
+    void syncBackgroundProximityMonitoring({
+      settings,
+      userLat: coords.lat,
+      userLng: coords.lng,
+      promptPermissions: false,
+    }).then((res) => applyGeofenceResultStatus(settings.notificationMode, res));
+  }, [settings, coords.lat, coords.lng, usingRealGps, applyGeofenceResultStatus]);
+
+  const requestPermissionsAndSyncNotification = useCallback(
+    async (nextSettings: ExplorerSettings) => {
+      const res = await syncBackgroundProximityMonitoring({
+        settings: nextSettings,
+        userLat: coords.lat,
+        userLng: coords.lng,
+        promptPermissions: true,
+      });
+      applyGeofenceResultStatus(nextSettings.notificationMode, res);
     },
-    [],
+    [coords.lat, coords.lng, applyGeofenceResultStatus],
+  );
+
+  const updateSettings = useCallback(
+    async (next: ExplorerSettings) => {
+      const prev = settings;
+      setSettings(next);
+      try {
+        const res = await mobileApi.updateSettings(next);
+        setUser(res.user);
+      } catch (err) {
+        setSettings(prev);
+        throw err;
+      }
+    },
+    [settings],
+  );
+
+  const handleOAuthCallbackUrl = useCallback(
+    async (
+      url: string,
+      options?: { fromDeepLink?: boolean },
+    ): Promise<{ ok: boolean; error?: string; suppressedAlert?: boolean }> => {
+      const now = Date.now();
+      for (const [k, entry] of recentlyHandledOAuthUrlsRef.current) {
+        if (now - entry.ts > 10_000) {
+          recentlyHandledOAuthUrlsRef.current.delete(k);
+        }
+      }
+
+      const shouldSuppressAlert = Boolean(
+        options?.fromDeepLink && oauthSessionInProgressRef.current,
+      );
+
+      const cached = recentlyHandledOAuthUrlsRef.current.get(url);
+      if (cached) {
+        return {
+          ...cached.result,
+          suppressedAlert: Boolean(options?.fromDeepLink),
+        };
+      }
+
+      const existing = inFlightOAuthCallbackRef.current;
+      if (existing && existing.url === url) {
+        const res = await existing.promise;
+        return {
+          ...res,
+          suppressedAlert: Boolean(options?.fromDeepLink),
+        };
+      }
+
+      const task = (async (): Promise<{ ok: boolean; error?: string }> => {
+        const { sessionToken, error } = extractOAuthResultFromUrl(url);
+        if (error || !sessionToken) {
+          await SecureStore.deleteItemAsync(PENDING_OAUTH_GUEST_KEY).catch(() => {});
+          return { ok: false, error: mapOAuthErrorToJapanese(error) };
+        }
+
+        const pendingGuestToken = await SecureStore.getItemAsync(
+          PENDING_OAUTH_GUEST_KEY,
+        ).catch(() => null);
+        await SecureStore.deleteItemAsync(PENDING_OAUTH_GUEST_KEY).catch(() => {});
+
+        await saveSessionToken(sessionToken);
+
+        if (pendingGuestToken && pendingGuestToken !== sessionToken) {
+          await mobileApi.mergeGuestSession(pendingGuestToken).catch(() => {});
+        }
+
+        await reloadSession();
+        await refreshSpots();
+        return { ok: true };
+      })();
+
+      inFlightOAuthCallbackRef.current = { url, promise: task };
+      if (shouldSuppressAlert) {
+        activeSessionDeepLinkRef.current = task;
+      }
+
+      try {
+        const res = await task;
+        recentlyHandledOAuthUrlsRef.current.set(url, {
+          result: res,
+          ts: Date.now(),
+        });
+        return {
+          ...res,
+          suppressedAlert: shouldSuppressAlert,
+        };
+      } finally {
+        if (inFlightOAuthCallbackRef.current?.url === url) {
+          inFlightOAuthCallbackRef.current = null;
+        }
+      }
+    },
+    [reloadSession, refreshSpots],
+  );
+
+  const signInWithOAuth = useCallback(
+    async (
+      provider: 'google' | 'twitter' | 'apple',
+    ): Promise<OAuthActionResult> => {
+      const previousToken = await getStoredSessionToken();
+      if (user?.isAnonymous && previousToken) {
+        await SecureStore.setItemAsync(
+          PENDING_OAUTH_GUEST_KEY,
+          previousToken,
+        ).catch(() => {});
+      } else {
+        await SecureStore.deleteItemAsync(PENDING_OAUTH_GUEST_KEY).catch(() => {});
+      }
+
+      const redirectUri = Linking.createURL('auth/callback');
+      const authUrl = mobileApi.getMobileOAuthStartUrl(provider, redirectUri);
+
+      activeSessionDeepLinkRef.current = null;
+      oauthSessionInProgressRef.current = true;
+      try {
+        const result = await WebBrowser.openAuthSessionAsync(authUrl, redirectUri);
+        if (result.type === 'success' && result.url) {
+          const cbRes = await handleOAuthCallbackUrl(result.url);
+          return cbRes.ok
+            ? { ok: true }
+            : { ok: false, error: cbRes.error };
+        }
+        const deepLinkTask = activeSessionDeepLinkRef.current as Promise<{
+          ok: boolean;
+          error?: string;
+        }> | null;
+        if (deepLinkTask) {
+          const cbRes = await deepLinkTask;
+          return cbRes.ok
+            ? { ok: true }
+            : { ok: false, error: cbRes.error };
+        }
+        await SecureStore.deleteItemAsync(PENDING_OAUTH_GUEST_KEY).catch(() => {});
+        if (result.type === 'cancel' || result.type === 'dismiss') {
+          return { ok: false, cancelled: true };
+        }
+        return {
+          ok: false,
+          error: 'ログイン処理を完了できませんでした。もう一度お試しください。',
+        };
+      } catch {
+        // 外部ブラウザフォールバック時、PENDING_OAUTH_GUEST_KEY は SecureStore に永続化されたままコールバックを待つ
+        oauthSessionInProgressRef.current = false;
+        activeSessionDeepLinkRef.current = null;
+        await Linking.openURL(authUrl);
+        return { ok: false, cancelled: true };
+      } finally {
+        oauthSessionInProgressRef.current = false;
+        activeSessionDeepLinkRef.current = null;
+      }
+    },
+    [user?.isAnonymous, handleOAuthCallbackUrl],
   );
 
   const signOut = useCallback(async () => {
     await mobileApi.signOut();
     await reloadSession();
-  }, [reloadSession]);
+    await refreshSpots();
+  }, [reloadSession, refreshSpots]);
 
   return (
     <AppContext.Provider
@@ -235,18 +531,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setSelectedMember,
         selectedMedia,
         setSelectedMedia,
+        selectedPrefecture,
+        setSelectedPrefecture,
+        onlyUnvisited,
+        setOnlyUnvisited,
         tagQuery,
         setTagQuery,
         pendingSharedUrl,
         setPendingSharedUrl,
         geofenceStatusText,
+        nearbySummary,
+        dismissNearbyBanner,
         refreshGpsLocation,
         setSimulatedCoords,
         refreshSpots,
         reloadSession,
         updateSettings,
-        signUp,
-        signIn,
+        requestPermissionsAndSyncNotification,
+        signInWithOAuth,
+        handleOAuthCallbackUrl,
         signOut,
       }}
     >

@@ -1,8 +1,11 @@
 'use client';
 
 import {
+  ALBUM_COPY,
   type AuthUser,
+  formatDistance,
   MEDIA_CATEGORY_META,
+  type MaskedSpotSummary,
   type Spot,
   type SpotComment,
   type SpotReportReason,
@@ -13,8 +16,10 @@ import {
   Award,
   Camera,
   CheckCircle2,
+  Compass,
   ExternalLink,
   Flag,
+  Loader2,
   Lock,
   MessageSquarePlus,
   Share2,
@@ -30,6 +35,8 @@ export interface SpotDetailModalProps {
   visitEntry?: VisitRecord;
   currentUser: AuthUser | null;
   initialComments: SpotComment[];
+  nearbyUnvisitedSpots?: MaskedSpotSummary[];
+  onOpenNearbyCompass?: (spotId: string) => void;
   onClose: () => void;
   onVisitUpdated: (updated: VisitRecord) => void;
   onSpotDeleted?: (spotId: string) => void;
@@ -40,6 +47,8 @@ export function SpotDetailModal({
   visitEntry,
   currentUser,
   initialComments,
+  nearbyUnvisitedSpots = [],
+  onOpenNearbyCompass,
   onClose,
   onVisitUpdated,
   onSpotDeleted,
@@ -62,7 +71,9 @@ export function SpotDetailModal({
   const [reportReason, setReportReason] =
     useState<SpotReportReason>('wrong_location');
   const [reportDetail, setReportDetail] = useState('');
+  const [submittingReport, setSubmittingReport] = useState(false);
   const [reportSent, setReportSent] = useState(false);
+  const [photoLightboxOpen, setPhotoLightboxOpen] = useState(false);
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -82,7 +93,7 @@ export function SpotDetailModal({
       }
       onVisitUpdated(data.visit);
       setPhotoCacheBust(Date.now());
-      setAlbumToast('✓ 非公開アルバム（R2）に写真を保存しました！');
+      setAlbumToast(`✓ ${ALBUM_COPY.photoSaved}`);
       setTimeout(() => setAlbumToast(null), 3000);
     } catch (err) {
       alert(err instanceof Error ? err.message : '画像の処理に失敗しました');
@@ -99,12 +110,19 @@ export function SpotDetailModal({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ privateMemo: memo }),
       });
-      const data = (await res.json()) as { visit?: VisitRecord };
-      if (res.ok && data.visit) {
-        onVisitUpdated(data.visit);
-        setAlbumToast('✓ アルバムメモを保存しました！');
-        setTimeout(() => setAlbumToast(null), 2500);
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        visit?: VisitRecord;
+      };
+      if (!res.ok || !data.visit) {
+        alert(data.error ?? 'メモの保存に失敗しました');
+        return;
       }
+      onVisitUpdated(data.visit);
+      setAlbumToast(`✓ ${ALBUM_COPY.memoSaved}`);
+      setTimeout(() => setAlbumToast(null), 2500);
+    } catch {
+      alert('通信エラーによりメモを保存できませんでした');
     } finally {
       setSavingMemo(false);
     }
@@ -128,6 +146,9 @@ export function SpotDetailModal({
         const data = (await res.json()) as { comment: SpotComment };
         setComments((prev) => [data.comment, ...prev]);
         setCommentText('');
+      } else {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        alert(errData.error ?? 'コメントの投稿に失敗しました');
       }
     } finally {
       setSubmittingComment(false);
@@ -136,17 +157,27 @@ export function SpotDetailModal({
 
   const handleSubmitReport = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch(`/api/spots/${spot.id}/reports`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        reason: reportReason,
-        detail: reportDetail,
-      }),
-    });
-    if (res.ok) {
-      setReportSent(true);
-      setReportDetail('');
+    setSubmittingReport(true);
+    try {
+      const res = await fetch(`/api/spots/${spot.id}/reports`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reason: reportReason,
+          detail: reportDetail,
+        }),
+      });
+      if (res.ok) {
+        setReportSent(true);
+        setReportDetail('');
+      } else {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        alert(data.error ?? '通報の送信に失敗しました');
+      }
+    } catch {
+      alert('通信エラーにより通報を送信できませんでした');
+    } finally {
+      setSubmittingReport(false);
     }
   };
 
@@ -160,7 +191,9 @@ export function SpotDetailModal({
   };
 
   const origin =
-    typeof window !== 'undefined' ? window.location.origin : 'https://seichi-compass.pages.dev';
+    typeof window !== 'undefined'
+      ? window.location.origin
+      : 'https://seichi-compass-reborn.vercel.app';
   const shareUrl = `${origin}/spots/${spot.id}`;
   const shareText =
     visitEntry?.status === 'visited'
@@ -175,7 +208,7 @@ export function SpotDetailModal({
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-      <div className="bg-white w-full sm:max-w-2xl max-h-[92vh] overflow-y-auto rounded-t-3xl sm:rounded-3xl shadow-2xl border border-sky-100">
+      <div className="bg-white w-full sm:max-w-2xl max-h-[92dvh] overflow-y-auto rounded-t-3xl sm:rounded-3xl shadow-2xl border border-sky-100">
         {/* ヘッダー */}
         <div className="sticky top-0 z-10 bg-white/95 backdrop-blur border-b border-slate-100 px-6 py-4 flex items-start justify-between gap-3">
           <div>
@@ -223,12 +256,26 @@ export function SpotDetailModal({
             <button
               type="button"
               onClick={onClose}
+              aria-label="閉じる"
               className="p-2 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
+
+        {visitEntry?.status === 'give_up' && onOpenNearbyCompass && (
+          <div className="px-6 pt-4">
+            <button
+              type="button"
+              onClick={() => onOpenNearbyCompass(spot.id)}
+              className="w-full py-3 px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold flex items-center justify-center gap-2 shadow-sm cursor-pointer"
+            >
+              <Compass className="w-4 h-4" />
+              現地に行って訪問達成にする（コンパスを開く）
+            </button>
+          </div>
+        )}
 
         <div className="p-6 space-y-7">
           {/* エピソード一覧 */}
@@ -316,6 +363,40 @@ export function SpotDetailModal({
             })}
           </section>
 
+          {/* 近くに別の未訪問の聖地があります（#19） */}
+          {nearbyUnvisitedSpots.length > 0 && (
+            <section className="rounded-2xl border border-indigo-200 bg-indigo-50/70 p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-extrabold text-indigo-950 flex items-center gap-1.5">
+                  <Compass className="w-4 h-4 text-indigo-600" />
+                  近くに別の未訪問の聖地があります（{nearbyUnvisitedSpots.length}件）
+                </h3>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {nearbyUnvisitedSpots.map((near) => (
+                  <button
+                    key={near.id}
+                    type="button"
+                    onClick={() => onOpenNearbyCompass?.(near.id)}
+                    className="text-left rounded-xl bg-white border border-indigo-200 hover:border-indigo-400 px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer transition"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold text-slate-900 truncate">
+                        {near.displayTitle}
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        {near.prefecture}・コンパスで探す
+                      </p>
+                    </div>
+                    <span className="shrink-0 text-xs font-black text-indigo-700 tabular-nums">
+                      {formatDistance(near.distanceMeters)} →
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+
           {/* ネタバレ防止シェアURL付き Xポスト & Googleマップ */}
           <div className="flex flex-wrap gap-3">
             <a
@@ -338,34 +419,54 @@ export function SpotDetailModal({
             </a>
           </div>
 
-          {/* 自分専用の巡礼アルバム（R2 非公開保存） */}
+          {/* 巡礼アルバム（#4, #11, #12, #14, #15） */}
           {visitEntry && (
             <section className="rounded-2xl border border-sky-200 bg-sky-50/50 p-4 space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <h3 className="text-sm font-extrabold text-sky-950 flex items-center gap-1.5">
                   <Camera className="w-4 h-4 text-sky-600" />
-                  自分専用の巡礼アルバム（非公開ストレージ）
+                  {ALBUM_COPY.title}
                 </h3>
                 <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-700 bg-white px-2 py-0.5 rounded-full border border-sky-200">
                   <Lock className="w-3 h-3" />
-                  本人のみ閲覧可能
+                  非公開
                 </span>
               </div>
+              <p className="text-[11px] text-slate-500">{ALBUM_COPY.notice}</p>
 
               {visitEntry.hasPrivatePhoto && (
-                <div className="relative rounded-xl overflow-hidden border border-sky-200 bg-white max-h-60 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => setPhotoLightboxOpen(true)}
+                  className="relative w-full rounded-xl overflow-hidden border border-sky-200 bg-slate-50 flex flex-col items-center cursor-zoom-in"
+                >
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
-                    src={`/api/me/visits/${spot.id}/photo?v=${photoCacheBust}`}
+                    src={`/api/me/visits/${spot.id}/photo?v=${encodeURIComponent(
+                      visitEntry.privatePhotoVersion ?? String(photoCacheBust),
+                    )}`}
                     alt="自分の巡礼写真"
-                    className="object-contain max-h-60"
+                    className="w-full max-h-[420px] object-contain"
                   />
-                </div>
+                  <span className="text-[10px] font-semibold text-slate-500 py-1">
+                    タップで拡大表示
+                  </span>
+                </button>
               )}
 
               <div className="flex items-center gap-2">
-                <label className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-sky-300 text-sky-800 text-xs font-bold hover:bg-sky-100 cursor-pointer">
-                  <Camera className="w-4 h-4" />
+                <label
+                  className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-sky-300 text-sky-800 text-xs font-bold transition ${
+                    uploadingPhoto
+                      ? 'opacity-60 cursor-wait'
+                      : 'hover:bg-sky-100 cursor-pointer'
+                  }`}
+                >
+                  {uploadingPhoto ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Camera className="w-4 h-4" />
+                  )}
                   {uploadingPhoto
                     ? 'アップロード中...'
                     : visitEntry.hasPrivatePhoto
@@ -397,9 +498,10 @@ export function SpotDetailModal({
                     type="button"
                     disabled={savingMemo}
                     onClick={handleSaveMemo}
-                    className="px-4 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:bg-sky-400 text-white text-xs font-bold cursor-pointer"
                   >
-                    {savingMemo ? '保存中...' : 'アルバムメモを保存'}
+                    {savingMemo && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    {savingMemo ? '保存中...' : '非公開メモを保存'}
                   </button>
                 </div>
               </div>
@@ -434,9 +536,12 @@ export function SpotDetailModal({
                 <button
                   type="submit"
                   disabled={submittingComment || !commentText.trim()}
-                  className="px-4 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-xs font-bold cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 text-white text-xs font-bold cursor-pointer"
                 >
-                  投稿する
+                  {submittingComment && (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  )}
+                  {submittingComment ? '投稿中...' : '投稿する'}
                 </button>
               </div>
             </form>
@@ -522,9 +627,13 @@ export function SpotDetailModal({
                   </button>
                   <button
                     type="submit"
-                    className="px-3.5 py-1 rounded-lg bg-rose-600 text-white font-bold cursor-pointer"
+                    disabled={submittingReport}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-lg bg-rose-600 disabled:bg-rose-400 text-white font-bold cursor-pointer"
                   >
-                    通報を送信
+                    {submittingReport && (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    )}
+                    {submittingReport ? '送信中...' : '通報を送信'}
                   </button>
                 </div>
               </form>
@@ -532,6 +641,29 @@ export function SpotDetailModal({
           </section>
         </div>
       </div>
+
+      {photoLightboxOpen && visitEntry?.hasPrivatePhoto && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-950/90 flex items-center justify-center p-4"
+          onClick={() => setPhotoLightboxOpen(false)}
+        >
+          <button
+            type="button"
+            onClick={() => setPhotoLightboxOpen(false)}
+            className="absolute top-4 right-4 px-3 py-1.5 rounded-full bg-white/20 text-white text-xs font-bold cursor-pointer"
+          >
+            ✕ 閉じる
+          </button>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={`/api/me/visits/${spot.id}/photo?v=${encodeURIComponent(
+              visitEntry.privatePhotoVersion ?? String(photoCacheBust),
+            )}`}
+            alt="自分の巡礼写真（拡大）"
+            className="max-w-full max-h-[88dvh] object-contain rounded-xl"
+          />
+        </div>
+      )}
     </div>
   );
 }

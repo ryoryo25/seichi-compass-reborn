@@ -2,7 +2,7 @@
   "expo": {
     "name": "聖地コンパス Reborn",
     "slug": "seichi-compass-reborn",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "icon": "./assets/icon.png",
     "orientation": "portrait",
     "scheme": "seichicompass",
@@ -14,11 +14,9 @@
       "infoPlist": {
         "NSLocationWhenInUseUsageDescription": "現在地から聖地までの距離・コンパス方位の計算と到着判定に使用します。",
         "NSLocationAlwaysAndWhenInUseUsageDescription": "お出かけ中に未訪問の聖地が近くにある際、バックグラウンドで通知をお届けするために使用します。",
-        "NSCameraUsageDescription": "聖地に到着した記念写真を自分専用の非公開アルバムに記録するために使用します。",
-        "NSPhotoLibraryUsageDescription": "聖地巡礼の記念写真を自分専用の非公開アルバムに保存するために使用します。",
+        "NSCameraUsageDescription": "聖地に到着した記念写真を巡礼アルバムに記録するために使用します。",
+        "NSPhotoLibraryUsageDescription": "聖地巡礼の記念写真を巡礼アルバムに保存するために使用します。",
         "UIBackgroundModes": [
-          "location",
-          "fetch",
           "location",
           "fetch"
         ]

@@ -56,12 +56,12 @@ function mapFolderToCategory(folderName: string): {
 
 function estimateArrivalRadius(title: string): number {
   if (/(ドーム|スタジアム|アリーナ|メッセ|国際展示場|空港|遊園地|ランド|スキー場)/.test(title)) {
-    return 180;
+    return 120;
   }
   if (/(公園|神社|寺|海岸|ビーチ|大学|体育館|駅)/.test(title)) {
-    return 110;
+    return 70;
   }
-  return 80;
+  return 40;
 }
 
 function normalizeTitleForDedup(title: string): string {

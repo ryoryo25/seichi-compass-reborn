@@ -1,4 +1,5 @@
 import {
+  ARRIVAL_RADIUS_PRESETS,
   HINATAZAKA_MEMBERS,
   MEDIA_CATEGORY_META,
   type MediaCategory,
@@ -10,6 +11,8 @@ import { useRouter } from 'expo-router';
 import { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
+  KeyboardAvoidingView,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -17,6 +20,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import MapView, { Marker } from 'react-native-maps';
 import { mobileApi } from '@/api/client.ts';
 import { useApp } from '@/context/AppContext.tsx';
@@ -25,6 +29,7 @@ const MEDIA_KEYS = Object.keys(MEDIA_CATEGORY_META) as MediaCategory[];
 
 export default function RegisterSpotScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const {
     user,
     coords,
@@ -42,7 +47,7 @@ export default function RegisterSpotScreen() {
   const [pinLat, setPinLat] = useState(coords.lat);
   const [pinLng, setPinLng] = useState(coords.lng);
   const [title, setTitle] = useState('');
-  const [arrivalRadiusMeters, setArrivalRadiusMeters] = useState(80);
+  const [arrivalRadiusMeters, setArrivalRadiusMeters] = useState(40);
   const [mediaCategory, setMediaCategory] = useState<MediaCategory>('youtube');
   const [description, setDescription] = useState('');
   const [referenceUrl, setReferenceUrl] = useState('');
@@ -207,7 +212,18 @@ export default function RegisterSpotScreen() {
   };
 
   return (
-    <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+    <KeyboardAvoidingView
+      style={styles.flex}
+      enabled={Platform.OS === 'android'}
+      behavior="height"
+      keyboardVerticalOffset={insets.top + 56}
+    >
+      <ScrollView
+        style={styles.container}
+        contentContainerStyle={styles.content}
+        keyboardShouldPersistTaps="handled"
+        automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}
+      >
       {user?.isAnonymous && (
         <Pressable
           style={styles.guestNotice}
@@ -415,22 +431,22 @@ export default function RegisterSpotScreen() {
 
         <Text style={styles.label}>GPS到着判定半径: {arrivalRadiusMeters}m</Text>
         <View style={styles.radiusRow}>
-          {[50, 80, 120, 200].map((r) => (
+          {ARRIVAL_RADIUS_PRESETS.map((preset) => (
             <Pressable
-              key={r}
+              key={preset.value}
               style={[
                 styles.chip,
-                arrivalRadiusMeters === r && styles.chipActive,
+                arrivalRadiusMeters === preset.value && styles.chipActive,
               ]}
-              onPress={() => setArrivalRadiusMeters(r)}
+              onPress={() => setArrivalRadiusMeters(preset.value)}
             >
               <Text
                 style={[
                   styles.chipText,
-                  arrivalRadiusMeters === r && styles.chipTextActive,
+                  arrivalRadiusMeters === preset.value && styles.chipTextActive,
                 ]}
               >
-                {r}m
+                {preset.shortLabel}
               </Text>
             </Pressable>
           ))}
@@ -450,13 +466,15 @@ export default function RegisterSpotScreen() {
           </Text>
         </Pressable>
       </View>
-    </ScrollView>
+      </ScrollView>
+    </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
+  flex: { flex: 1 },
   container: { flex: 1, backgroundColor: '#f8fafc' },
-  content: { padding: 14, gap: 14, paddingBottom: 40 },
+  content: { padding: 14, gap: 14, paddingBottom: 120 },
   guestNotice: {
     backgroundColor: '#fef3c7',
     borderColor: '#fcd34d',

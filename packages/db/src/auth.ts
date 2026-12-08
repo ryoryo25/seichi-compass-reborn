@@ -58,6 +58,13 @@ export function createBetterAuth(env: BetterAuthEnv) {
     emailAndPassword: {
       enabled: false,
     },
+    account: {
+      accountLinking: {
+        enabled: true,
+        trustedProviders: ['google', 'apple'],
+        requireLocalEmailVerified: false,
+      },
+    },
     socialProviders,
     plugins: [
       anonymous({

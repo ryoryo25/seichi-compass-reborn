@@ -1,6 +1,6 @@
 import { resolveRepository } from '@seichi/db';
 import { MEDIA_CATEGORY_META, type MediaCategory, maskSpotTitle } from '@seichi/shared';
-import { Compass } from 'lucide-react';
+import { Compass, ExternalLink, Smartphone } from 'lucide-react';
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
@@ -58,6 +58,10 @@ export default async function SpotSharePage({ params }: SpotSharePageProps) {
     new Set(spot.episodes.flatMap((e) => e.members)),
   ).slice(0, 6);
 
+  const appDownloadUrl = process.env.NEXT_PUBLIC_APP_DOWNLOAD_URL;
+  const appStoreUrl = process.env.NEXT_PUBLIC_APP_STORE_URL;
+  const playStoreUrl = process.env.NEXT_PUBLIC_PLAY_STORE_URL;
+
   return (
     <div className="min-h-screen flex items-center justify-center p-4 bg-gradient-to-b from-sky-50 to-white">
       <div className="max-w-md w-full bg-white rounded-3xl border border-sky-100 shadow-xl p-7 text-center space-y-6">
@@ -109,9 +113,56 @@ export default async function SpotSharePage({ params }: SpotSharePageProps) {
             <Compass className="w-4 h-4" />
             この聖地をコンパスで探す
           </Link>
+          <a
+            href={`seichicompass://compass/${encodeURIComponent(spot.id)}`}
+            className="w-full py-2.5 px-4 rounded-2xl bg-sky-50 border border-sky-200 text-sky-800 font-extrabold text-xs flex items-center justify-center gap-2 hover:bg-sky-100"
+          >
+            <Smartphone className="w-4 h-4" />
+            アプリ版で開く（インストール済みの方向け・推奨）
+          </a>
+          {(appDownloadUrl || appStoreUrl || playStoreUrl) && (
+            <div className="flex flex-wrap justify-center gap-2">
+              {appDownloadUrl && (
+                <a
+                  href={appDownloadUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white border border-sky-200 text-sky-800 text-[11px] font-bold hover:bg-sky-50"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  アプリを入手
+                </a>
+              )}
+              {appStoreUrl && (
+                <a
+                  href={appStoreUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white border border-sky-200 text-sky-800 text-[11px] font-bold hover:bg-sky-50"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  App Store
+                </a>
+              )}
+              {playStoreUrl && (
+                <a
+                  href={playStoreUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white border border-sky-200 text-sky-800 text-[11px] font-bold hover:bg-sky-50"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  Google Play
+                </a>
+              )}
+            </div>
+          )}
+          <p className="text-[11px] text-slate-400">
+            ※ ブラウザ版は端末仕様により方位が不安定な場合があるため、アプリ版での探索をおすすめします。
+          </p>
           <Link
             href="/"
-            className="block text-xs font-bold text-slate-500 hover:text-sky-700 py-2"
+            className="block text-xs font-bold text-slate-500 hover:text-sky-700 py-1"
           >
             周辺の聖地一覧トップへ
           </Link>

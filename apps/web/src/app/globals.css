@@ -10,3 +10,36 @@ body {
   color: #0f172a;
   font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", Meiryo, sans-serif;
 }
+
+@keyframes radar-ping {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.72;
+  }
+  80% {
+    transform: scale(1.26);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.26);
+    opacity: 0;
+  }
+}
+
+@keyframes arrived-glow {
+  0%,
+  100% {
+    box-shadow: 0 0 18px rgba(16, 185, 129, 0.25);
+  }
+  50% {
+    box-shadow: 0 0 42px rgba(16, 185, 129, 0.55);
+  }
+}
+
+.animate-radar-ping {
+  animation: radar-ping var(--radar-duration, 2s) cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+.animate-arrived-glow {
+  animation: arrived-glow 1.8s ease-in-out infinite;
+}

@@ -103,7 +103,7 @@ export const SpotSchema = z.object({
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
   prefecture: z.string(),
-  arrivalRadiusMeters: z.number().int().min(30).max(500).default(80),
+  arrivalRadiusMeters: z.number().int().min(20).max(500).default(40),
   episodes: z.array(SpotEpisodeSchema).min(1),
   createdAt: z.string(),
 });
@@ -122,6 +122,7 @@ export const VisitRecordSchema = z.object({
   selfDiscovered: z.boolean(),
   privateMemo: z.string().optional(),
   hasPrivatePhoto: z.boolean().default(false),
+  privatePhotoVersion: z.string().optional(),
   visitedAt: z.string(),
 });
 export type VisitRecord = z.infer<typeof VisitRecordSchema>;
@@ -201,7 +202,7 @@ export const CreateSpotInputSchema = z.object({
   title: z.string().min(1).max(120),
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
-  arrivalRadiusMeters: z.number().int().min(30).max(500).default(80),
+  arrivalRadiusMeters: z.number().int().min(20).max(500).default(40),
   mediaCategory: MediaCategorySchema,
   description: z.string().min(1).max(1000),
   referenceUrl: z.string().max(500).optional().or(z.literal('')),
@@ -214,7 +215,7 @@ export const UpdateSpotInputSchema = z.object({
   title: z.string().min(1).max(120).optional(),
   lat: z.number().min(-90).max(90).optional(),
   lng: z.number().min(-180).max(180).optional(),
-  arrivalRadiusMeters: z.number().int().min(30).max(500).optional(),
+  arrivalRadiusMeters: z.number().int().min(20).max(500).optional(),
 });
 export type UpdateSpotInput = z.infer<typeof UpdateSpotInputSchema>;
 

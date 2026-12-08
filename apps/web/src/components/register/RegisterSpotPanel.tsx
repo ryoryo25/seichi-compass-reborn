@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  ARRIVAL_RADIUS_PRESETS,
   type AuthUser,
   HINATAZAKA_MEMBERS,
   MEDIA_CATEGORY_META,
@@ -72,7 +73,7 @@ export function RegisterSpotPanel({
   const [referenceUrl, setReferenceUrl] = useState('');
   const [selectedMembers, setSelectedMembers] = useState<string[]>([]);
   const [hashtagsInput, setHashtagsInput] = useState('');
-  const [arrivalRadiusMeters, setArrivalRadiusMeters] = useState(80);
+  const [arrivalRadiusMeters, setArrivalRadiusMeters] = useState(40);
 
   const [submitStatus, setSubmitStatus] = useState<{
     type: 'success' | 'error';
@@ -476,10 +477,11 @@ export function RegisterSpotPanel({
                 onChange={(e) => setArrivalRadiusMeters(Number(e.target.value))}
                 className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs bg-white"
               >
-                <option value={50}>50m（店舗・ピンポイント）</option>
-                <option value={80}>80m（標準）</option>
-                <option value={150}>150m（公園・駅・大型施設）</option>
-                <option value={250}>250m（ドーム・スタジアム）</option>
+                {ARRIVAL_RADIUS_PRESETS.map((preset) => (
+                  <option key={preset.value} value={preset.value}>
+                    {preset.label}
+                  </option>
+                ))}
               </select>
             </div>
           </div>

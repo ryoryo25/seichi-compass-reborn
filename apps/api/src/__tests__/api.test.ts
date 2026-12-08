@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import type { R2LikeBucket } from '@seichi/db';
+import { type R2LikeBucket, resolveRepository } from '@seichi/db';
 import {
   ApiMetaResponseSchema,
   haversineDistanceMeters,
@@ -12,7 +12,7 @@ import {
   RADAR_MAX_OFFSET_METERS,
   ResolvedLocationResponseSchema,
 } from '@seichi/shared';
-import { type ApiBindings, apiApp } from '../app.ts';
+import { type ApiBindings, apiApp, resolveSafeMobileRedirect } from '../app.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const localDataDir = path.resolve(__dirname, '../../../../.local-data');
@@ -276,7 +276,7 @@ describe('@seichi/api Hono RPC 統合テスト', () => {
     assert.equal(unlockData.visit.status, 'visited');
     assert.equal(unlockData.visit.selfDiscovered, true);
 
-    // 4. ゲストが自分専用の非公開写真を R2 へ保存
+    // 4. ゲストが自分専用の非公開写真を保存（privatePhotoVersion の変化も確認）
     const putPhotoRes = await apiApp.request(
       'https://seichi.example/api/me/visits/spot_gme98q_0/photo',
       {
@@ -290,7 +290,36 @@ describe('@seichi/api Hono RPC 統合テスト', () => {
       env,
     );
     assert.equal(putPhotoRes.status, 200);
+    const putPhotoData = (await putPhotoRes.json()) as {
+      visit: { privatePhotoVersion?: string };
+    };
+    assert.ok(putPhotoData.visit.privatePhotoVersion);
     assert.equal(bucket.keys().length, 1);
+
+    // ゲスト設定を変更しておく（OAuthアカウント結合時に未カスタマイズアカウントへ引き継がれるか確認）
+    await apiApp.request(
+      'https://seichi.example/api/me/settings',
+      {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${guestSession.sessionToken}`,
+        },
+        body: JSON.stringify({
+          maskLevel: 'hard',
+          tagVisibility: 'media_only',
+          mapMode: 'treasure',
+          notificationMode: 'out_and_about',
+          notificationRadiusMeters: 500,
+          notificationCooldownHours: 72,
+          notificationMembers: ['小坂菜緒'],
+          publicProfileStats: true,
+          defaultPublicComment: true,
+          nickname: 'ゲスト探索者A',
+        }),
+      },
+      env,
+    );
 
     // 5. 他ユーザーからは非公開写真を取得できないこと (404)
     const forbiddenPhotoRes = await apiApp.request(
@@ -302,30 +331,115 @@ describe('@seichi/api Hono RPC 統合テスト', () => {
     );
     assert.equal(forbiddenPhotoRes.status, 404);
 
-    // 6. ゲストから本登録へサインアップすると訪問記録とR2写真が自動引き継ぎされること
-    const uniqueEmail = `test_${Date.now()}@seichi.example`;
-    const signupRes = await apiApp.request(
+    // 6. メール/パスワード認証は410で廃止済。OAuthアカウントへゲスト記録とR2写真を /auth/merge-guest で引き継ぎできること
+    const legacySignupRes = await apiApp.request(
       'https://seichi.example/api/auth/signup',
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${guestSession.sessionToken}`,
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: 'テストおひさま',
-          email: uniqueEmail,
+          name: '旧登録テスト',
+          email: 'legacy@seichi.example',
           password: 'password1234',
         }),
       },
       env,
     );
-    assert.equal(signupRes.status, 200);
-    const signupData = (await signupRes.json()) as {
-      sessionToken: string;
+    assert.equal(legacySignupRes.status, 410);
+
+    const legacySigninRes = await apiApp.request(
+      'https://seichi.example/api/auth/signin',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'legacy@seichi.example',
+          password: 'password1234',
+        }),
+      },
+      env,
+    );
+    assert.equal(legacySigninRes.status, 410);
+
+    // 匿名ユーザーからの merge-guest は 403 になること
+    const anonMergeRes = await apiApp.request(
+      'https://seichi.example/api/auth/merge-guest',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${otherSession.sessionToken}`,
+        },
+        body: JSON.stringify({ guestSessionToken: guestSession.sessionToken }),
+      },
+      env,
+    );
+    assert.equal(anonMergeRes.status, 403);
+
+    // OAuth認証済みアカウントをテスト用に作成し、ゲストの訪問記録・R2写真を自動引き継ぎ
+    const uniqueEmail = `test_${Date.now()}@seichi.example`;
+    const oauthSession = await resolveRepository().signUpOrLinkEmail({
+      name: 'テストおひさま',
+      email: uniqueEmail,
+      password: 'oauth-only-test-secret',
+    });
+
+    const mergeRes = await apiApp.request(
+      'https://seichi.example/api/auth/merge-guest',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${oauthSession.sessionToken}`,
+        },
+        body: JSON.stringify({ guestSessionToken: guestSession.sessionToken }),
+      },
+      env,
+    );
+    assert.equal(mergeRes.status, 200);
+    const mergeData = (await mergeRes.json()) as {
+      merged: boolean;
+      user: {
+        name: string;
+        settings: {
+          maskLevel: string;
+          nickname: string;
+        };
+      };
       visits: Record<string, { hasPrivatePhoto: boolean }>;
     };
-    assert.equal(signupData.visits.spot_gme98q_0?.hasPrivatePhoto, true);
+    assert.equal(mergeData.merged, true);
+    assert.equal(mergeData.user.name, 'テストおひさま');
+    assert.equal(mergeData.user.settings.nickname, 'テストおひさま');
+    assert.equal(mergeData.user.settings.maskLevel, 'hard');
+    assert.equal(mergeData.visits.spot_gme98q_0?.hasPrivatePhoto, true);
+
+    // ゲスト側の探索・通知設定が引き継がれていること
+    const postMergeSessionRes = await apiApp.request(
+      'https://seichi.example/api/auth/session',
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${oauthSession.sessionToken}` },
+      },
+      env,
+    );
+    const postMergeSession = (await postMergeSessionRes.json()) as {
+      user: {
+        settings: {
+          maskLevel: string;
+          notificationMembers: string[];
+        };
+      };
+    };
+    assert.equal(postMergeSession.user.settings.maskLevel, 'hard');
+    assert.deepEqual(postMergeSession.user.settings.notificationMembers, [
+      '小坂菜緒',
+    ]);
+
+    const signupData = {
+      sessionToken: oauthSession.sessionToken,
+      visits: mergeData.visits,
+    };
 
     // 引き継ぎ後の新セッショントークンで本人写真を取得できること (200)
     const ownerPhotoRes = await apiApp.request(
@@ -563,5 +677,212 @@ describe('@seichi/api Hono RPC 統合テスト', () => {
     assert.equal(delRes.status, 200);
     // 削除されたスポットに紐づくR2キーがクリーンアップされ、元の1件のみ残ること
     assert.equal(bucket.keys().length, 1);
+  });
+
+  it('モバイルOAuthリダイレクト検証・oauth-bridgeエラー遷移・excludeUnlocked・スポット基準nearbyUnvisitedSpots', async () => {
+    // 1. resolveSafeMobileRedirect のフェイルクローズとフラグメント除去
+    assert.equal(
+      resolveSafeMobileRedirect('seichicompass://auth/callback'),
+      'seichicompass://auth/callback',
+    );
+    assert.equal(
+      resolveSafeMobileRedirect('seichicompass://auth/callback#injected=1'),
+      'seichicompass://auth/callback',
+    );
+    assert.equal(
+      resolveSafeMobileRedirect('https://evil.example/steal'),
+      'seichicompass://auth/callback',
+    );
+    // NODE_ENV が development 以外（未設定含む）では exp:// も拒否される
+    assert.equal(
+      resolveSafeMobileRedirect('exp://192.168.1.5:8081/--/auth/callback'),
+      'seichicompass://auth/callback',
+    );
+
+    // 2. oauth-bridge がモバイルエラー時にディープリンクへリダイレクトしCookieを破棄すること
+    const mobileErrRes = await apiApp.request(
+      'https://seichi.example/api/auth/oauth-bridge?error=access_denied',
+      {
+        headers: {
+          Cookie:
+            'seichi_oauth_client=mobile; seichi_oauth_redirect=seichicompass%3A%2F%2Fauth%2Fcallback; seichi_oauth_guest=tok_dummy',
+        },
+      },
+      {},
+    );
+    assert.equal(mobileErrRes.status, 302);
+    assert.equal(
+      mobileErrRes.headers.get('Location'),
+      'seichicompass://auth/callback#error=access_denied',
+    );
+
+    // Webエラー時は /?auth_error=... へ戻ること
+    const webErrRes = await apiApp.request(
+      'https://seichi.example/api/auth/oauth-bridge?error=account_not_linked',
+      {},
+      {},
+    );
+    assert.equal(webErrRes.status, 302);
+    assert.equal(
+      webErrRes.headers.get('Location'),
+      '/?auth_error=account_not_linked',
+    );
+
+    // 3. unlockSpot が対象スポット基準（東京駅ではなく現地スポット周辺）の nearbyUnvisitedSpots を返し、excludeUnlocked で除外されること
+    const sessionRes = await apiApp.request(
+      'https://seichi.example/api/auth/session',
+      { method: 'POST' },
+      {},
+    );
+    const sessionData = (await sessionRes.json()) as { sessionToken: string };
+    const unlockRes = await apiApp.request(
+      'https://seichi.example/api/spots/spot_gme98q_0/unlock',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionData.sessionToken}`,
+        },
+        body: JSON.stringify({
+          userLat: 35.665242,
+          userLng: 139.705812,
+          mode: 'give_up',
+          mapMode: 'treasure',
+        }),
+      },
+      {},
+    );
+    assert.equal(unlockRes.status, 200);
+    const unlockJson = (await unlockRes.json()) as {
+      nearbyUnvisitedSpots?: Array<{ id: string; distanceMeters: number }>;
+    };
+    assert.ok(Array.isArray(unlockJson.nearbyUnvisitedSpots));
+    assert.ok(
+      unlockJson.nearbyUnvisitedSpots.every(
+        (s) => s.id !== 'spot_gme98q_0' && s.distanceMeters <= 1000,
+      ),
+    );
+
+    const excludedSearchRes = await apiApp.request(
+      'https://seichi.example/api/spots/search',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionData.sessionToken}`,
+        },
+        body: JSON.stringify({
+          lat: 35.665242,
+          lng: 139.705812,
+          limit: 5,
+          excludeUnlocked: true,
+        }),
+      },
+      {},
+    );
+    assert.equal(excludedSearchRes.status, 200);
+    const excludedSearchJson = (await excludedSearchRes.json()) as {
+      spots: Array<{ id: string; isUnlocked: boolean }>;
+    };
+    assert.equal(excludedSearchJson.spots.length, 5);
+    assert.ok(
+      excludedSearchJson.spots.every(
+        (s) => s.id !== 'spot_gme98q_0' && !s.isUnlocked,
+      ),
+    );
+  });
+
+  it('非公開設定・表示名保持とHTTPSログアウト時の__Secure-Cookie削除を検証する', async () => {
+    const account = await resolveRepository().signUpOrLinkEmail({
+      name: 'Google表示名ユーザー',
+      email: `privacy_${Date.now()}@seichi.example`,
+      password: 'oauth-only-test-secret',
+    });
+
+    // 既存アカウントで統計非公開・コメント既定OFFのみ変更（他はデフォルトのまま）
+    const putSettingsRes = await apiApp.request(
+      'https://seichi.example/api/me/settings',
+      {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${account.sessionToken}`,
+        },
+        body: JSON.stringify({
+          maskLevel: 'normal',
+          tagVisibility: 'all',
+          mapMode: 'treasure',
+          notificationMode: 'power_save',
+          notificationRadiusMeters: 300,
+          notificationCooldownHours: 24,
+          notificationMembers: [],
+          publicProfileStats: false,
+          defaultPublicComment: false,
+          nickname: 'Google表示名ユーザー',
+        }),
+      },
+      {},
+    );
+    assert.equal(putSettingsRes.status, 200);
+
+    // 2台目ブラウザ等で初期設定のままの匿名ゲストを作成し統合しても、非公開設定・名前が維持されること
+    const guestRes = await apiApp.request(
+      'https://seichi.example/api/auth/session',
+      { method: 'POST' },
+      {},
+    );
+    const guest = (await guestRes.json()) as { sessionToken: string };
+
+    const mergeRes = await apiApp.request(
+      'https://seichi.example/api/auth/merge-guest',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${account.sessionToken}`,
+        },
+        body: JSON.stringify({ guestSessionToken: guest.sessionToken }),
+      },
+      {},
+    );
+    assert.equal(mergeRes.status, 200);
+    const mergeData = (await mergeRes.json()) as {
+      user: {
+        name: string;
+        publicProfileStats: boolean;
+        settings: {
+          publicProfileStats: boolean;
+          defaultPublicComment: boolean;
+          nickname: string;
+        };
+      };
+    };
+    assert.equal(mergeData.user.name, 'Google表示名ユーザー');
+    assert.equal(mergeData.user.publicProfileStats, false);
+    assert.equal(mergeData.user.settings.publicProfileStats, false);
+    assert.equal(mergeData.user.settings.defaultPublicComment, false);
+
+    // HTTPS環境でのサインアウトは __Secure-better-auth.session_token も削除すること
+    const signoutRes = await apiApp.request(
+      'https://seichi.example/api/auth/signout',
+      {
+        method: 'POST',
+        headers: {
+          Cookie:
+            'seichi_session=dummy; __Secure-better-auth.session_token=dummy2',
+        },
+      },
+      {},
+    );
+    assert.equal(signoutRes.status, 200);
+    const setCookies =
+      typeof signoutRes.headers.getSetCookie === 'function'
+        ? signoutRes.headers.getSetCookie()
+        : [signoutRes.headers.get('set-cookie') ?? ''];
+    const joinedCookies = setCookies.join('\n');
+    assert.match(joinedCookies, /seichi_session=;/);
+    assert.match(joinedCookies, /better-auth\.session_token=;/);
+    assert.match(joinedCookies, /__Secure-better-auth\.session_token=;/);
+    assert.match(joinedCookies, /__Secure-better-auth\.session_token=;[^\n]*Secure/i);
   });
 });

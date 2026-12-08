@@ -33,6 +33,36 @@ import {
   visits,
 } from './schema.ts';
 
+function extractPhotoVersion(r2Key?: string | null): string | undefined {
+  if (!r2Key) return undefined;
+  const match = r2Key.match(/_(\d+)\.[a-z0-9]+$/i);
+  if (match?.[1]) return match[1];
+  let hash = 0;
+  for (let i = 0; i < r2Key.length; i++) {
+    hash = (hash * 31 + r2Key.charCodeAt(i)) >>> 0;
+  }
+  return hash.toString(36);
+}
+
+function isDefaultExplorerSettings(
+  s?: ExplorerSettings | null,
+  publicProfileStatsOverride?: boolean,
+): boolean {
+  if (publicProfileStatsOverride === false) return false;
+  if (!s) return true;
+  return (
+    s.maskLevel === 'normal' &&
+    s.tagVisibility === 'all' &&
+    s.mapMode === 'treasure' &&
+    s.notificationMode === 'power_save' &&
+    s.notificationRadiusMeters === 300 &&
+    s.notificationCooldownHours === 24 &&
+    (s.notificationMembers?.length ?? 0) === 0 &&
+    s.publicProfileStats !== false &&
+    s.defaultPublicComment !== false
+  );
+}
+
 function toAuthUser(row: typeof users.$inferSelect): AuthUser {
   const settings = ExplorerSettingsSchema.parse({
     ...(row.settingsJson ?? {}),
@@ -220,6 +250,64 @@ export class NeonPostgisRepository implements SeichiRepository {
       .update(spotReports)
       .set({ reporterUserId: toUserId })
       .where(eq(spotReports.reporterUserId, fromGuestUserId));
+
+    // 統合先アカウントが未カスタマイズ（デフォルト設定）の場合のみ、ゲスト中の設定を引き継ぐ
+    const userRows = await this.db
+      .select()
+      .from(users)
+      .where(inArray(users.id, [fromGuestUserId, toUserId]));
+    const guestUserRow = userRows.find((u) => u.id === fromGuestUserId);
+    const targetUserRow = userRows.find((u) => u.id === toUserId);
+    if (
+      guestUserRow?.settingsJson &&
+      targetUserRow &&
+      isDefaultExplorerSettings(
+        targetUserRow.settingsJson,
+        targetUserRow.publicProfileStats,
+      )
+    ) {
+      const guestParsed = ExplorerSettingsSchema.parse({
+        ...guestUserRow.settingsJson,
+        publicProfileStats: guestUserRow.publicProfileStats,
+      });
+      const guestHasCustomName =
+        Boolean(guestParsed.nickname?.trim()) &&
+        guestParsed.nickname.trim() !== 'おひさま探索者';
+      const guestHasCustomSettings =
+        !isDefaultExplorerSettings(
+          guestParsed,
+          guestUserRow.publicProfileStats,
+        ) || guestHasCustomName;
+
+      if (guestHasCustomSettings) {
+        const targetEffectiveName = (
+          targetUserRow.settingsJson?.nickname ??
+          targetUserRow.name ??
+          ''
+        ).trim();
+        const hasCustomTargetName =
+          targetEffectiveName.length > 0 &&
+          targetEffectiveName !== 'おひさま探索者';
+        const mergedNickname = hasCustomTargetName
+          ? targetEffectiveName
+          : guestHasCustomName
+            ? guestParsed.nickname.trim()
+            : 'おひさま探索者';
+        const mergedSettings = ExplorerSettingsSchema.parse({
+          ...guestParsed,
+          nickname: mergedNickname,
+        });
+        await this.db
+          .update(users)
+          .set({
+            name: mergedNickname,
+            publicProfileStats: mergedSettings.publicProfileStats,
+            settingsJson: mergedSettings,
+            updatedAt: new Date(),
+          })
+          .where(eq(users.id, toUserId));
+      }
+    }
 
     // 不要になった匿名ゲストユーザー行を削除（sessions 等も cascade 削除）
     await this.db
@@ -840,6 +928,7 @@ export class NeonPostgisRepository implements SeichiRepository {
         selfDiscovered: r.visit.selfDiscovered,
         privateMemo: r.visit.privateMemo ?? undefined,
         hasPrivatePhoto: Boolean(r.visit.privatePhotoR2Key),
+        privatePhotoVersion: extractPhotoVersion(r.visit.privatePhotoR2Key),
         visitedAt: r.visit.visitedAt.toISOString(),
       };
     }
@@ -884,6 +973,7 @@ export class NeonPostgisRepository implements SeichiRepository {
       selfDiscovered: upserted!.selfDiscovered,
       privateMemo: upserted!.privateMemo ?? undefined,
       hasPrivatePhoto: Boolean(upserted!.privatePhotoR2Key),
+      privatePhotoVersion: extractPhotoVersion(upserted!.privatePhotoR2Key),
       visitedAt: upserted!.visitedAt.toISOString(),
     };
   }
@@ -932,6 +1022,7 @@ export class NeonPostgisRepository implements SeichiRepository {
       selfDiscovered: updated!.selfDiscovered,
       privateMemo: updated!.privateMemo ?? undefined,
       hasPrivatePhoto: Boolean(updated!.privatePhotoR2Key),
+      privatePhotoVersion: extractPhotoVersion(updated!.privatePhotoR2Key),
       visitedAt: updated!.visitedAt.toISOString(),
     };
   }

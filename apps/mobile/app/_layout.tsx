@@ -3,6 +3,7 @@ import * as Notifications from 'expo-notifications';
 import { Stack, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect } from 'react';
+import { Alert } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AppProvider, useApp } from '@/context/AppContext.tsx';
 
@@ -30,13 +31,20 @@ function extractGoogleMapsUrl(raw: string): string | null {
 
 function NavigationBridge() {
   const router = useRouter();
-  const { setPendingSharedUrl } = useApp();
+  const { setPendingSharedUrl, handleOAuthCallbackUrl } = useApp();
 
-  // 1. バックグラウンド近接通知タップ → 該当スポットのコンパス画面へ直行
+  // 1. バックグラウンド近接通知タップ → 該当スポットのコンパス画面または探索タブへ直行
   useEffect(() => {
     const sub = Notifications.addNotificationResponseReceivedListener(
       (response) => {
-        const spotId = response.notification.request.content.data?.spotId;
+        const data = response.notification.request.content.data as
+          | { spotId?: unknown; action?: unknown }
+          | undefined;
+        if (data?.action === 'open_explore') {
+          router.push('/(tabs)');
+          return;
+        }
+        const spotId = data?.spotId;
         if (typeof spotId === 'string' && spotId.length > 0) {
           router.push(`/compass/${encodeURIComponent(spotId)}`);
         }
@@ -45,10 +53,41 @@ function NavigationBridge() {
     return () => sub.remove();
   }, [router]);
 
-  // 2. Googleマップ共有URL / ディープリンク受信 → 聖地登録タブへ自動セット
+  // 2. OAuth コールバック / アプリ内ディープリンク / Googleマップ共有URL受信
   useEffect(() => {
     const handleIncomingUrl = (url: string | null) => {
       if (!url) return;
+
+      if (url.includes('auth/callback')) {
+        void handleOAuthCallbackUrl(url, { fromDeepLink: true }).then((res) => {
+          if (!res.ok && !res.suppressedAlert && res.error) {
+            Alert.alert('ログインエラー', res.error);
+          }
+        });
+        return;
+      }
+
+      try {
+        const parsed = Linking.parse(url);
+        const path = (parsed.path ?? '').replace(/^\/+/, '');
+        if (path.startsWith('compass/')) {
+          const targetId = path.slice('compass/'.length);
+          if (targetId) {
+            router.push(`/compass/${encodeURIComponent(targetId)}`);
+            return;
+          }
+        }
+        if (path.startsWith('spot/')) {
+          const targetId = path.slice('spot/'.length);
+          if (targetId) {
+            router.push(`/spot/${encodeURIComponent(targetId)}`);
+            return;
+          }
+        }
+      } catch {
+        // Ignore malformed deep links
+      }
+
       const gmapUrl = extractGoogleMapsUrl(url);
       if (gmapUrl) {
         setPendingSharedUrl(gmapUrl);
@@ -61,7 +100,7 @@ function NavigationBridge() {
       handleIncomingUrl(ev.url),
     );
     return () => sub.remove();
-  }, [router, setPendingSharedUrl]);
+  }, [router, setPendingSharedUrl, handleOAuthCallbackUrl]);
 
   return null;
 }
@@ -84,6 +123,20 @@ export default function RootLayout() {
             name="compass/[id]"
             options={{
               title: '聖地コンパス誘導',
+              headerBackTitle: '戻る',
+            }}
+          />
+          <Stack.Screen
+            name="spot/[id]"
+            options={{
+              title: '聖地詳細',
+              headerBackTitle: '戻る',
+            }}
+          />
+          <Stack.Screen
+            name="settings"
+            options={{
+              title: '設定',
               headerBackTitle: '戻る',
             }}
           />

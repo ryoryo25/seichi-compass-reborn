@@ -1,11 +1,14 @@
 import {
   formatDistance,
+  getVisitStatusBadge,
   HINATAZAKA_MEMBERS,
   MEDIA_CATEGORY_META,
   type MaskedSpotSummary,
   type MediaCategory,
 } from '@seichi/shared';
-import { useRouter } from 'expo-router';
+import * as Location from 'expo-location';
+import { useFocusEffect, useRouter } from 'expo-router';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -32,8 +35,14 @@ export default function ExploreListScreen() {
     setSelectedMember,
     selectedMedia,
     setSelectedMedia,
+    selectedPrefecture,
+    setSelectedPrefecture,
+    onlyUnvisited,
+    setOnlyUnvisited,
     tagQuery,
     setTagQuery,
+    nearbySummary,
+    dismissNearbyBanner,
     refreshGpsLocation,
     refreshSpots,
   } = useApp();
@@ -42,20 +51,69 @@ export default function ExploreListScreen() {
   const visitedCount = visitList.filter((v) => v.status === 'visited').length;
   const selfDiscoveredCount = visitList.filter((v) => v.selfDiscovered).length;
 
+  const [deviceHeadingDeg, setDeviceHeadingDeg] = useState<number | null>(null);
+  const lastHeadingRef = useRef<{ deg: number; ts: number }>({ deg: 0, ts: 0 });
+
+  useFocusEffect(
+    useCallback(() => {
+      let cancelled = false;
+      let sub: Location.LocationSubscription | null = null;
+      void (async () => {
+        const perm = await Location.getForegroundPermissionsAsync().catch(
+          () => null,
+        );
+        if (cancelled || !perm || perm.status !== 'granted') return;
+        const nextSub = await Location.watchHeadingAsync((heading) => {
+          const raw =
+            heading.trueHeading >= 0 ? heading.trueHeading : heading.magHeading;
+          if (!Number.isFinite(raw)) return;
+          const deg = ((raw % 360) + 360) % 360;
+          const now = Date.now();
+          let diff = Math.abs(deg - lastHeadingRef.current.deg);
+          if (diff > 180) diff = 360 - diff;
+          if (
+            lastHeadingRef.current.ts === 0 ||
+            (diff >= 6 && now - lastHeadingRef.current.ts >= 150)
+          ) {
+            lastHeadingRef.current = { deg, ts: now };
+            setDeviceHeadingDeg(deg);
+          }
+        }).catch(() => null);
+        if (cancelled) {
+          nextSub?.remove();
+          return;
+        }
+        sub = nextSub;
+      })();
+      return () => {
+        cancelled = true;
+        sub?.remove();
+      };
+    }, []),
+  );
+
+  const displayedSpots = useMemo(() => {
+    return onlyUnvisited
+      ? spots.filter((s) => s.visitStatus === 'unvisited')
+      : spots;
+  }, [spots, onlyUnvisited]);
+
   const renderSpotItem = ({ item }: { item: MaskedSpotSummary }) => {
-    const statusBadge =
-      item.visitStatus === 'visited'
-        ? item.selfDiscovered
-          ? { text: '✨ 自力発見', bg: '#dcfce7', fg: '#166534' }
-          : { text: '✅ 訪問済', bg: '#e0f2fe', fg: '#075985' }
-        : item.visitStatus === 'give_up'
-          ? { text: '🏳️ 救済閲覧', bg: '#fef3c7', fg: '#92400e' }
-          : { text: '🔒 未解禁', bg: '#f1f5f9', fg: '#475569' };
+    const statusBadge = getVisitStatusBadge(
+      item.visitStatus,
+      item.selfDiscovered,
+    );
 
     return (
       <Pressable
         style={styles.card}
-        onPress={() => router.push(`/compass/${encodeURIComponent(item.id)}`)}
+        onPress={() =>
+          router.push(
+            item.isUnlocked
+              ? `/spot/${encodeURIComponent(item.id)}`
+              : `/compass/${encodeURIComponent(item.id)}`,
+          )
+        }
       >
         <View style={styles.cardHeader}>
           <View style={styles.prefRow}>
@@ -77,7 +135,17 @@ export default function ExploreListScreen() {
             <Text
               style={[
                 styles.arrowIcon,
-                { transform: [{ rotate: `${item.bearingDeg}deg` }] },
+                {
+                  transform: [
+                    {
+                      rotate: `${
+                        deviceHeadingDeg !== null
+                          ? (item.bearingDeg - deviceHeadingDeg + 360) % 360
+                          : item.bearingDeg
+                      }deg`,
+                    },
+                  ],
+                },
               ]}
             >
               ↑
@@ -137,15 +205,64 @@ export default function ExploreListScreen() {
         </Pressable>
       </View>
 
+      {/* フォアグラウンド近接バナー（#9, #19） */}
+      {nearbySummary && (
+        <View style={styles.nearbyBanner}>
+          <Pressable
+            style={{ flex: 1 }}
+            onPress={() => {
+              const target = nearbySummary.nearest;
+              const count = nearbySummary.count;
+              dismissNearbyBanner();
+              if (count === 1) {
+                router.push(`/compass/${encodeURIComponent(target.id)}`);
+              }
+            }}
+          >
+            <Text style={styles.nearbyBannerTitle}>
+              {nearbySummary.count === 1
+                ? '🧭 近くに未訪問の聖地が1件あります！'
+                : `🧭 近くに未訪問の聖地が${nearbySummary.count}件あります！`}
+            </Text>
+            <Text style={styles.nearbyBannerBody}>
+              {nearbySummary.count === 1
+                ? `『${nearbySummary.nearest.displayTitle}』（残り ${formatDistance(nearbySummary.nearest.distanceMeters)}）タップで探索`
+                : `最寄り『${nearbySummary.nearest.displayTitle}』（残り ${formatDistance(nearbySummary.nearest.distanceMeters)}）ほか`}
+            </Text>
+          </Pressable>
+          <Pressable onPress={dismissNearbyBanner} style={styles.nearbyCloseBtn}>
+            <Text style={styles.nearbyCloseText}>閉じる</Text>
+          </Pressable>
+        </View>
+      )}
+
       {/* キーワード・フィルタ */}
       <View style={styles.filterBox}>
-        <TextInput
-          style={styles.searchInput}
-          placeholder="番組名・楽曲・ハッシュタグで絞り込み..."
-          placeholderTextColor="#94a3b8"
-          value={tagQuery}
-          onChangeText={setTagQuery}
-        />
+        <View style={styles.searchRow}>
+          <TextInput
+            style={[styles.searchInput, { flex: 1 }]}
+            placeholder="番組名・楽曲・ハッシュタグで絞り込み..."
+            placeholderTextColor="#94a3b8"
+            value={tagQuery}
+            onChangeText={setTagQuery}
+          />
+          <Pressable
+            style={[
+              styles.unvisitedToggle,
+              onlyUnvisited && styles.unvisitedToggleActive,
+            ]}
+            onPress={() => setOnlyUnvisited(!onlyUnvisited)}
+          >
+            <Text
+              style={[
+                styles.unvisitedToggleText,
+                onlyUnvisited && styles.unvisitedToggleTextActive,
+              ]}
+            >
+              未発見のみ
+            </Text>
+          </Pressable>
+        </View>
 
         {/* メディア種別チップ */}
         <ScrollView
@@ -189,6 +306,53 @@ export default function ExploreListScreen() {
             );
           })}
         </ScrollView>
+
+        {/* 都道府県絞り込みチップ（#17 Web版と統一） */}
+        {meta?.prefectures && meta.prefectures.length > 0 && (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.chipScroll}
+          >
+            <Pressable
+              style={[
+                styles.filterChip,
+                selectedPrefecture === '' && styles.filterChipActive,
+              ]}
+              onPress={() => setSelectedPrefecture('')}
+            >
+              <Text
+                style={[
+                  styles.filterChipText,
+                  selectedPrefecture === '' && styles.filterChipTextActive,
+                ]}
+              >
+                🗾 全国
+              </Text>
+            </Pressable>
+            {meta.prefectures.map((p) => {
+              const active = selectedPrefecture === p.prefecture;
+              return (
+                <Pressable
+                  key={p.prefecture}
+                  style={[styles.filterChip, active && styles.filterChipActive]}
+                  onPress={() =>
+                    setSelectedPrefecture(active ? '' : p.prefecture)
+                  }
+                >
+                  <Text
+                    style={[
+                      styles.filterChipText,
+                      active && styles.filterChipTextActive,
+                    ]}
+                  >
+                    {p.prefecture} ({p.totalSpots})
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        )}
 
         {/* メンバー絞り込みチップ */}
         <ScrollView
@@ -234,18 +398,21 @@ export default function ExploreListScreen() {
         </ScrollView>
       </View>
 
-      {loadingSpots && spots.length === 0 ? (
+      {loadingSpots && displayedSpots.length === 0 ? (
         <View style={styles.centerBox}>
           <ActivityIndicator size="large" color="#0284c7" />
           <Text style={styles.loadingText}>近くの聖地をスキャン中...</Text>
         </View>
       ) : (
         <FlatList
-          data={spots}
+          data={displayedSpots}
+          extraData={deviceHeadingDeg}
           keyExtractor={(item) => item.id}
           renderItem={renderSpotItem}
           refreshing={loadingSpots}
           onRefresh={() => void refreshSpots()}
+          keyboardDismissMode="on-drag"
+          keyboardShouldPersistTaps="handled"
           contentContainerStyle={styles.listContent}
           ListEmptyComponent={
             <View style={styles.centerBox}>
@@ -281,15 +448,32 @@ const styles = StyleSheet.create({
     borderRadius: 999,
   },
   gpsBtnText: { color: '#ffffff', fontSize: 12, fontWeight: '700' },
+  nearbyBanner: {
+    backgroundColor: '#0284c7',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  nearbyBannerTitle: { color: '#e0f2fe', fontSize: 11, fontWeight: '800' },
+  nearbyBannerBody: { color: '#ffffff', fontSize: 13, fontWeight: '900', marginTop: 2 },
+  nearbyCloseBtn: { paddingHorizontal: 8, paddingVertical: 4 },
+  nearbyCloseText: { color: '#e0f2fe', fontSize: 11, fontWeight: '700' },
   filterBox: {
     backgroundColor: '#ffffff',
     paddingVertical: 8,
     borderBottomWidth: 1,
     borderBottomColor: '#e2e8f0',
   },
-  searchInput: {
+  searchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
     marginHorizontal: 12,
     marginBottom: 6,
+  },
+  searchInput: {
     paddingHorizontal: 12,
     paddingVertical: 8,
     borderRadius: 10,
@@ -297,6 +481,15 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: '#0f172a',
   },
+  unvisitedToggle: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: '#f1f5f9',
+  },
+  unvisitedToggleActive: { backgroundColor: '#0284c7' },
+  unvisitedToggleText: { fontSize: 11, fontWeight: '700', color: '#334155' },
+  unvisitedToggleTextActive: { color: '#ffffff' },
   chipScroll: { paddingHorizontal: 12, paddingVertical: 3, gap: 6 },
   filterChip: {
     paddingHorizontal: 11,

@@ -5,6 +5,7 @@ import {
   type ExplorerSettings,
   ExplorerSettingsSchema,
   formatDistance,
+  getVisitStatusBadge,
   haversineDistanceMeters,
   HINATAZAKA_MEMBERS,
   MEDIA_CATEGORY_META,
@@ -24,6 +25,7 @@ import {
   PlusCircle,
   Radar,
   Search,
+  Settings,
   ShieldCheck,
   UserCheck,
   UserPlus,
@@ -32,7 +34,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AuthModal } from '@/components/auth/AuthModal';
 import { CompassView } from '@/components/compass/CompassView';
 import { SeichiMap } from '@/components/map/SeichiMap';
-import { ProfileSettingsPanel } from '@/components/profile/ProfileSettingsPanel';
+import { ProfilePanel } from '@/components/profile/ProfilePanel';
+import { SettingsPanel } from '@/components/profile/SettingsPanel';
 import { RegisterSpotPanel } from '@/components/register/RegisterSpotPanel';
 import { SpotDetailModal } from '@/components/spot/SpotDetailModal';
 
@@ -52,6 +55,7 @@ const DEMO_LOCATION_PRESETS: ReadonlyArray<{
 
 export default function HomePage() {
   const [activeTab, setActiveTab] = useState<TabKey>('explore');
+  const [showSettingsView, setShowSettingsView] = useState(false);
   const [sessionReady, setSessionReady] = useState(false);
 
   // サーバー同期された認証ユーザー & 訪問記録
@@ -61,9 +65,13 @@ export default function HomePage() {
   );
   const [visitBook, setVisitBook] = useState<Record<string, VisitRecord>>({});
   const [showAuthModal, setShowAuthModal] = useState(false);
+  const [authErrorBanner, setAuthErrorBanner] = useState<string | null>(null);
 
   // 位置情報 & シミュレーター
-  const [isDemoMode, setIsDemoMode] = useState(true);
+  const [isDemoMode, setIsDemoMode] = useState(false);
+  const [hasGpsFix, setHasGpsFix] = useState(false);
+  const [gpsError, setGpsError] = useState<string | null>(null);
+  const [metaLoaded, setMetaLoaded] = useState(false);
   const [showSimulatorBar, setShowSimulatorBar] = useState(false);
   const [userLat, setUserLat] = useState(DEMO_LOCATION_PRESETS[0]!.lat);
   const [userLng, setUserLng] = useState(DEMO_LOCATION_PRESETS[0]!.lng);
@@ -120,6 +128,13 @@ export default function HomePage() {
     useState<MaskedSpotSummary | null>(null);
   const [needsCompassPermission, setNeedsCompassPermission] = useState(false);
   const lastGpsPosRef = useRef<{ lat: number; lng: number } | null>(null);
+  const hasAbsoluteOrientationRef = useRef(false);
+  const lastHeadingEmitRef = useRef<{ deg: number; ts: number }>({
+    deg: 0,
+    ts: 0,
+  });
+  const initialCompassTargetRef = useRef<string | null>(null);
+  const handledInitialVisitedCompassRef = useRef(false);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -132,23 +147,62 @@ export default function HomePage() {
   const [unlockedModalData, setUnlockedModalData] = useState<{
     spot: Spot;
     comments: SpotComment[];
+    nearbyUnvisitedSpots: MaskedSpotSummary[];
   } | null>(null);
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [isUnlocking, setIsUnlocking] = useState(false);
 
-  // 接近通知クールダウン
+  // 接近通知クールダウン（都内連続通知を防ぐため30分のグローバル間引き＋件数集約＋localStorage永続化）
   const notifiedSpotTimestamps = useRef<Record<string, number>>({});
-  const [proximityToastSpot, setProximityToastSpot] =
-    useState<MaskedSpotSummary | null>(null);
+  const lastGlobalNotifyTsRef = useRef(0);
+  const [proximityToastInfo, setProximityToastInfo] = useState<{
+    count: number;
+    nearest: MaskedSpotSummary;
+  } | null>(null);
 
-  // URL クエリ (?compass=spot_id) からのコンパス直接起動
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    try {
+      const raw = window.localStorage.getItem('seichi_web_notify_state_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          lastGlobalTs?: number;
+          spotTs?: Record<string, number>;
+        };
+        if (typeof parsed.lastGlobalTs === 'number') {
+          lastGlobalNotifyTsRef.current = parsed.lastGlobalTs;
+        }
+        if (parsed.spotTs && typeof parsed.spotTs === 'object') {
+          notifiedSpotTimestamps.current = parsed.spotTs;
+        }
+      }
+    } catch {
+      // ignore localStorage errors
+    }
+
     const params = new URLSearchParams(window.location.search);
     const compassTarget = params.get('compass');
     if (compassTarget) {
+      initialCompassTargetRef.current = compassTarget;
       setSelectedCompassSpotId(compassTarget);
       setActiveTab('explore');
+    }
+    const authError = params.get('auth_error');
+    if (authError) {
+      const msg =
+        authError === 'access_denied'
+          ? 'ログインがキャンセルされました。'
+          : authError === 'account_not_linked'
+            ? '既存アカウントとの連携処理に失敗しました。しばらく経ってから再度お試しください。'
+            : 'ログイン処理に失敗しました。もう一度お試しください。';
+      setAuthErrorBanner(msg);
+      params.delete('auth_error');
+      const nextQs = params.toString();
+      window.history.replaceState(
+        null,
+        '',
+        `${window.location.pathname}${nextQs ? `?${nextQs}` : ''}`,
+      );
     }
   }, []);
 
@@ -187,6 +241,8 @@ export default function HomePage() {
       }
     } catch {
       // ignore
+    } finally {
+      setMetaLoaded(true);
     }
   }, []);
 
@@ -194,41 +250,57 @@ export default function HomePage() {
     fetchMeta();
   }, [fetchMeta]);
 
-  const applyOrientationEvent = useCallback((event: DeviceOrientationEvent) => {
-    const webkitHeading = (
-      event as DeviceOrientationEvent & { webkitCompassHeading?: number }
-    ).webkitCompassHeading;
-    const rawHeading =
-      typeof webkitHeading === 'number'
-        ? webkitHeading
-        : typeof event.alpha === 'number'
-          ? (360 - event.alpha) % 360
-          : null;
-    if (rawHeading === null) return;
+  const applyOrientationEvent = useCallback(
+    (event: DeviceOrientationEvent, isAbsoluteSource: boolean) => {
+      const webkitHeading = (
+        event as DeviceOrientationEvent & { webkitCompassHeading?: number }
+      ).webkitCompassHeading;
+      if (!isAbsoluteSource && typeof webkitHeading !== 'number' && !event.absolute) {
+        return;
+      }
+      const rawHeading =
+        typeof webkitHeading === 'number'
+          ? webkitHeading
+          : typeof event.alpha === 'number'
+            ? (360 - event.alpha) % 360
+            : null;
+      if (rawHeading === null) return;
 
-    const hist = headingHistoryRef.current;
-    const rad = (rawHeading * Math.PI) / 180;
-    hist.sin[hist.pos] = Math.sin(rad);
-    hist.cos[hist.pos] = Math.cos(rad);
-    hist.pitch[hist.pos] = typeof event.beta === 'number' ? event.beta : 0;
-    hist.pos = (hist.pos + 1) % 10;
-    hist.count = Math.min(10, hist.count + 1);
+      const hist = headingHistoryRef.current;
+      const rad = (rawHeading * Math.PI) / 180;
+      hist.sin[hist.pos] = Math.sin(rad);
+      hist.cos[hist.pos] = Math.cos(rad);
+      hist.pitch[hist.pos] = typeof event.beta === 'number' ? event.beta : 0;
+      hist.pos = (hist.pos + 1) % 10;
+      hist.count = Math.min(10, hist.count + 1);
 
-    let sumSin = 0;
-    let sumCos = 0;
-    let sumPitch = 0;
-    for (let i = 0; i < hist.count; i++) {
-      sumSin += hist.sin[i]!;
-      sumCos += hist.cos[i]!;
-      sumPitch += hist.pitch[i]!;
-    }
-    const avgHeading =
-      ((Math.atan2(sumSin / hist.count, sumCos / hist.count) * 180) / Math.PI +
-        360) %
-      360;
-    setDeviceHeadingDeg(avgHeading);
-    setDevicePitchDeg(sumPitch / hist.count);
-  }, []);
+      let sumSin = 0;
+      let sumCos = 0;
+      let sumPitch = 0;
+      for (let i = 0; i < hist.count; i++) {
+        sumSin += hist.sin[i]!;
+        sumCos += hist.cos[i]!;
+        sumPitch += hist.pitch[i]!;
+      }
+      const avgHeading =
+        ((Math.atan2(sumSin / hist.count, sumCos / hist.count) * 180) /
+          Math.PI +
+          360) %
+        360;
+      const avgPitch = sumPitch / hist.count;
+
+      const nowTs = Date.now();
+      const angleDelta = Math.abs(
+        ((avgHeading - lastHeadingEmitRef.current.deg + 540) % 360) - 180,
+      );
+      if (angleDelta >= 1 || nowTs - lastHeadingEmitRef.current.ts >= 60) {
+        lastHeadingEmitRef.current = { deg: avgHeading, ts: nowTs };
+        setDeviceHeadingDeg(avgHeading);
+        setDevicePitchDeg(avgPitch);
+      }
+    },
+    [],
+  );
 
   const handleRequestCompassPermission = useCallback(async () => {
     if (typeof DeviceOrientationEvent === 'undefined') return;
@@ -270,6 +342,8 @@ export default function HomePage() {
     if ('geolocation' in navigator) {
       watchId = navigator.geolocation.watchPosition(
         (pos) => {
+          setHasGpsFix(true);
+          setGpsError(null);
           const nextLat = Number(pos.coords.latitude.toFixed(6));
           const nextLng = Number(pos.coords.longitude.toFixed(6));
           const prev = lastGpsPosRef.current;
@@ -282,27 +356,52 @@ export default function HomePage() {
             setUserLng(nextLng);
           }
         },
-        () => {},
+        (err) => {
+          setGpsError(
+            err.code === 1
+              ? '位置情報へのアクセスが拒否されています。ブラウザの設定から位置情報を許可してください（現在は仮の基準位置を表示中）。'
+              : '現在地GPSを取得できませんでした。屋外や電波の良い場所で再取得してください。',
+          );
+        },
         { enableHighAccuracy: true, maximumAge: 5000 },
       );
+    } else {
+      setGpsError('このブラウザでは位置情報（GPS）が利用できません。');
     }
 
-    window.addEventListener(
-      'deviceorientationabsolute',
-      applyOrientationEvent as EventListener,
-      true,
-    );
-    window.addEventListener('deviceorientation', applyOrientationEvent, true);
+    const onAbsoluteOrientation = (event: Event) => {
+      hasAbsoluteOrientationRef.current = true;
+      applyOrientationEvent(event as DeviceOrientationEvent, true);
+    };
+    const onRelativeOrientation = (event: DeviceOrientationEvent) => {
+      const webkitHeading = (
+        event as DeviceOrientationEvent & { webkitCompassHeading?: number }
+      ).webkitCompassHeading;
+      if (
+        hasAbsoluteOrientationRef.current &&
+        !event.absolute &&
+        typeof webkitHeading !== 'number'
+      ) {
+        return;
+      }
+      applyOrientationEvent(
+        event,
+        Boolean(event.absolute || typeof webkitHeading === 'number'),
+      );
+    };
+
+    window.addEventListener('deviceorientationabsolute', onAbsoluteOrientation, true);
+    window.addEventListener('deviceorientation', onRelativeOrientation, true);
     return () => {
       if (watchId !== null) navigator.geolocation.clearWatch(watchId);
       window.removeEventListener(
         'deviceorientationabsolute',
-        applyOrientationEvent as EventListener,
+        onAbsoluteOrientation,
         true,
       );
       window.removeEventListener(
         'deviceorientation',
-        applyOrientationEvent,
+        onRelativeOrientation,
         true,
       );
     };
@@ -400,15 +499,24 @@ export default function HomePage() {
     visitBook,
   ]);
 
-  // 5. 接近通知検知
+  // 5. 接近通知検知（実GPS取得またはデモ選択後・グローバル30分間引き＋件数集約＋localStorage永続化）
   useEffect(() => {
-    if (!sessionReady || settings.notificationMode === 'off' || spots.length === 0) {
+    if (
+      !sessionReady ||
+      !metaLoaded ||
+      (!isDemoMode && !hasGpsFix) ||
+      settings.notificationMode === 'off' ||
+      spots.length === 0
+    ) {
       return;
     }
     const now = Date.now();
+    if (now - lastGlobalNotifyTsRef.current < 30 * 60 * 1000) {
+      return;
+    }
     const cooldownMs = settings.notificationCooldownHours * 3600 * 1000;
 
-    const candidate = spots.find((s) => {
+    const candidates = spots.filter((s) => {
       if (s.visitStatus !== 'unvisited') return false;
       if (s.distanceMeters > settings.notificationRadiusMeters) return false;
       const lastNotified = notifiedSpotTimestamps.current[s.id] ?? 0;
@@ -416,12 +524,39 @@ export default function HomePage() {
       return s.matchesNotificationMembers !== false;
     });
 
-    if (candidate) {
-      notifiedSpotTimestamps.current[candidate.id] = now;
-      setProximityToastSpot(candidate);
+    if (candidates.length > 0) {
+      lastGlobalNotifyTsRef.current = now;
+      for (const c of candidates) {
+        notifiedSpotTimestamps.current[c.id] = now;
+      }
+      if (typeof window !== 'undefined') {
+        try {
+          const validEntries = Object.entries(notifiedSpotTimestamps.current)
+            .filter(([, ts]) => now - ts < cooldownMs)
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 60);
+          notifiedSpotTimestamps.current = Object.fromEntries(validEntries);
+          window.localStorage.setItem(
+            'seichi_web_notify_state_v1',
+            JSON.stringify({
+              lastGlobalTs: now,
+              spotTs: notifiedSpotTimestamps.current,
+            }),
+          );
+        } catch {
+          // ignore
+        }
+      }
+      setProximityToastInfo({
+        count: candidates.length,
+        nearest: candidates[0]!,
+      });
     }
   }, [
     sessionReady,
+    metaLoaded,
+    isDemoMode,
+    hasGpsFix,
     spots,
     settings.notificationMode,
     settings.notificationRadiusMeters,
@@ -446,15 +581,24 @@ export default function HomePage() {
   }, [spots, selectedCompassSpotId, fallbackCompassSpot]);
 
   const handleUpdateSettings = async (next: ExplorerSettings) => {
+    const prevSettings = settings;
     setSettings(next);
-    const res = await fetch('/api/me/settings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(next),
-    });
-    if (res.ok) {
+    try {
+      const res = await fetch('/api/me/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      });
+      if (!res.ok) {
+        setSettings(prevSettings);
+        alert('設定の保存に失敗しました');
+        return;
+      }
       const data = (await res.json()) as { user: AuthUser };
       setCurrentUser(data.user);
+    } catch {
+      setSettings(prevSettings);
+      alert('通信エラーにより設定を保存できませんでした');
     }
   };
 
@@ -477,46 +621,63 @@ export default function HomePage() {
     await initSession();
   };
 
-  const handleUnlockSpot = async (
-    spotId: string,
-    mode: 'arrive' | 'give_up' | 'view_unlocked',
-  ) => {
-    setIsUnlocking(true);
-    setUnlockError(null);
-    try {
-      const res = await fetch(`/api/spots/${spotId}/unlock`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          userLat,
-          userLng,
-          mode,
-          mapMode: settings.mapMode,
-        }),
-      });
-      const data = (await res.json()) as {
-        error?: string;
-        spot?: Spot;
-        visit?: VisitRecord;
-        comments?: SpotComment[];
-      };
-      if (!res.ok || !data.spot) {
-        setUnlockError(data.error ?? '解禁できませんでした');
-        return;
-      }
+  const handleUnlockSpot = useCallback(
+    async (
+      spotId: string,
+      mode: 'arrive' | 'give_up' | 'view_unlocked',
+    ) => {
+      setIsUnlocking(true);
+      setUnlockError(null);
+      try {
+        const res = await fetch(`/api/spots/${spotId}/unlock`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            userLat,
+            userLng,
+            mode,
+            mapMode: settings.mapMode,
+          }),
+        });
+        const data = (await res.json()) as {
+          error?: string;
+          spot?: Spot;
+          visit?: VisitRecord;
+          comments?: SpotComment[];
+          nearbyUnvisitedSpots?: MaskedSpotSummary[];
+        };
+        if (!res.ok || !data.spot) {
+          setUnlockError(data.error ?? '解禁できませんでした');
+          return;
+        }
 
-      if (data.visit) {
-        setVisitBook((prev) => ({ ...prev, [spotId]: data.visit! }));
-      }
+        if (data.visit) {
+          setVisitBook((prev) => ({ ...prev, [spotId]: data.visit! }));
+        }
 
-      setUnlockedModalData({
-        spot: data.spot,
-        comments: data.comments ?? [],
-      });
-    } finally {
-      setIsUnlocking(false);
+        setUnlockedModalData({
+          spot: data.spot,
+          comments: data.comments ?? [],
+          nearbyUnvisitedSpots: data.nearbyUnvisitedSpots ?? [],
+        });
+      } finally {
+        setIsUnlocking(false);
+      }
+    },
+    [userLat, userLng, settings.mapMode],
+  );
+
+  // ?compass=<spotId> で訪問済みスポットを開いた場合は詳細モーダルを自動表示
+  useEffect(() => {
+    if (!sessionReady || handledInitialVisitedCompassRef.current) return;
+    const target = initialCompassTargetRef.current;
+    if (!target) return;
+    if (visitBook[target]?.status === 'visited') {
+      handledInitialVisitedCompassRef.current = true;
+      setSelectedCompassSpotId(null);
+      void handleUnlockSpot(target, 'view_unlocked');
     }
-  };
+  }, [sessionReady, visitBook, handleUnlockSpot]);
 
   const handleDemoApproach = async (spotId: string) => {
     const res = await fetch(`/api/demo/approach/${spotId}`, { method: 'POST' });
@@ -527,6 +688,32 @@ export default function HomePage() {
     setUserLng(pos.lng);
     setUnlockError(null);
   };
+
+  const requestWebGpsFix = useCallback(() => {
+    if (typeof window === 'undefined' || !('geolocation' in navigator)) {
+      setGpsError('このブラウザでは位置情報（GPS）が利用できません。');
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setHasGpsFix(true);
+        setGpsError(null);
+        const nextLat = Number(pos.coords.latitude.toFixed(6));
+        const nextLng = Number(pos.coords.longitude.toFixed(6));
+        lastGpsPosRef.current = { lat: nextLat, lng: nextLng };
+        setUserLat(nextLat);
+        setUserLng(nextLng);
+      },
+      (err) => {
+        setGpsError(
+          err.code === 1
+            ? '位置情報へのアクセスが拒否されています。ブラウザの設定から位置情報を許可してください（現在は仮の基準位置を表示中）。'
+            : '現在地GPSを取得できませんでした。屋外や電波の良い場所で再取得してください。',
+        );
+      },
+      { enableHighAccuracy: true, timeout: 10_000, maximumAge: 0 },
+    );
+  }, []);
 
   const nudgeLocation = (dLat: number, dLng: number) => {
     setIsDemoMode(true);
@@ -603,18 +790,34 @@ export default function HomePage() {
                 className="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-2xs cursor-pointer"
               >
                 <UserPlus className="w-3.5 h-3.5" />
-                ログイン / 登録
+                ログイン
               </button>
             ) : (
               <button
                 type="button"
-                onClick={() => setActiveTab('profile')}
+                onClick={() => {
+                  setActiveTab('profile');
+                  setShowSettingsView(false);
+                }}
                 className="px-3 py-1.5 rounded-xl bg-sky-50 border border-sky-200 text-sky-800 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <UserCheck className="w-3.5 h-3.5" />
                 {currentUser?.name}
               </button>
             )}
+
+            <button
+              type="button"
+              aria-label="設定を開く"
+              onClick={() => setShowSettingsView((v) => !v)}
+              className={`p-2 rounded-xl border cursor-pointer ${
+                showSettingsView
+                  ? 'bg-sky-600 text-white border-sky-600'
+                  : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <Settings className="w-4 h-4" />
+            </button>
           </div>
         </div>
 
@@ -716,16 +919,52 @@ export default function HomePage() {
         )}
       </header>
 
+      {/* OAuth エラーバナー */}
+      {authErrorBanner && (
+        <div className="max-w-xl mx-auto w-full px-4 pt-3">
+          <div className="rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 px-4 py-3 text-xs font-bold flex items-center justify-between gap-2">
+            <span>⚠️ {authErrorBanner}</span>
+            <button
+              type="button"
+              onClick={() => setAuthErrorBanner(null)}
+              className="text-rose-500 hover:text-rose-800 px-2 py-0.5 cursor-pointer"
+            >
+              閉じる
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* GPS未取得/拒否警告バナー */}
+      {gpsError && !(isDemoMode && meta.enableDemoSimulator) && (
+        <div className="max-w-xl mx-auto w-full px-4 pt-3">
+          <div className="rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 px-4 py-3 text-xs font-bold flex items-center justify-between gap-2">
+            <span>📡 {gpsError}</span>
+            <button
+              type="button"
+              onClick={requestWebGpsFix}
+              className="shrink-0 px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-extrabold cursor-pointer"
+            >
+              現在地を再取得
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* 接近通知トースト */}
-      {proximityToastSpot && (
+      {proximityToastInfo && (
         <div className="max-w-xl mx-auto w-full px-4 pt-3">
           <div className="rounded-2xl bg-gradient-to-r from-sky-600 to-indigo-600 text-white p-3.5 shadow-lg flex items-center justify-between gap-3">
             <button
               type="button"
               onClick={() => {
-                setSelectedCompassSpotId(proximityToastSpot.id);
+                if (proximityToastInfo.count === 1) {
+                  setSelectedCompassSpotId(proximityToastInfo.nearest.id);
+                } else {
+                  setSelectedCompassSpotId(null);
+                }
                 setActiveTab('explore');
-                setProximityToastSpot(null);
+                setProximityToastInfo(null);
               }}
               className="flex items-center gap-3 text-left flex-1 cursor-pointer"
             >
@@ -734,17 +973,20 @@ export default function HomePage() {
               </div>
               <div>
                 <p className="text-[11px] font-bold text-sky-100">
-                  近くに未発見の聖地があります！（タップでコンパス起動）
+                  {proximityToastInfo.count === 1
+                    ? '近くに未訪問の聖地が1件あります！（タップでコンパス起動）'
+                    : `近くに未訪問の聖地が ${proximityToastInfo.count} 件あります！（タップで探索リストへ）`}
                 </p>
                 <p className="text-sm font-black">
-                  {proximityToastSpot.displayTitle}（残り{' '}
-                  {formatDistance(proximityToastSpot.distanceMeters)}）
+                  {proximityToastInfo.count === 1
+                    ? `${proximityToastInfo.nearest.displayTitle}（残り ${formatDistance(proximityToastInfo.nearest.distanceMeters)}）`
+                    : `最寄り: ${proximityToastInfo.nearest.displayTitle}（残り ${formatDistance(proximityToastInfo.nearest.distanceMeters)}）ほか`}
                 </p>
               </div>
             </button>
             <button
               type="button"
-              onClick={() => setProximityToastSpot(null)}
+              onClick={() => setProximityToastInfo(null)}
               className="text-xs text-sky-100 hover:text-white px-2 py-1 cursor-pointer"
             >
               閉じる
@@ -758,16 +1000,19 @@ export default function HomePage() {
         <nav className="inline-flex rounded-2xl bg-white p-1.5 border border-sky-100 shadow-xs gap-1">
           {(
             [
-              { key: 'explore', label: '周辺・コンパス探索', icon: Compass },
-              { key: 'map', label: '聖地マップ（レーダー/通常）', icon: MapIcon },
-              { key: 'register', label: '聖地を追加・管理', icon: PlusCircle },
-              { key: 'profile', label: 'マイアルバム・設定', icon: Award },
+              { key: 'explore', label: '探索', icon: Compass },
+              { key: 'map', label: 'マップ', icon: MapIcon },
+              { key: 'register', label: '聖地登録', icon: PlusCircle },
+              { key: 'profile', label: 'マイページ', icon: Award },
             ] as const
           ).map(({ key, label, icon: Icon }) => (
             <button
               key={key}
               type="button"
-              onClick={() => setActiveTab(key)}
+              onClick={() => {
+                setActiveTab(key);
+                setShowSettingsView(false);
+              }}
               className={`px-4 py-2 rounded-xl text-xs font-extrabold inline-flex items-center gap-2 transition cursor-pointer ${
                 activeTab === key
                   ? 'bg-sky-600 text-white shadow-sm'
@@ -783,36 +1028,51 @@ export default function HomePage() {
 
       {/* メイン領域 */}
       <main className="flex-1 max-w-6xl mx-auto w-full px-4 py-5">
-        {activeTab === 'explore' && (
-          <div>
-            {activeCompassSpot ? (
-              <CompassView
-                spot={activeCompassSpot}
-                deviceHeadingDeg={deviceHeadingDeg}
-                devicePitchDeg={devicePitchDeg}
-                isDemoMode={isDemoMode && meta.enableDemoSimulator}
-                isUnlocking={isUnlocking}
-                needsCompassPermission={needsCompassPermission}
-                errorMessage={unlockError}
-                onBack={() => {
-                  setSelectedCompassSpotId(null);
-                  setUnlockError(null);
-                }}
-                onRequestCompassPermission={() =>
-                  void handleRequestCompassPermission()
-                }
-                onDemoApproach={() => handleDemoApproach(activeCompassSpot.id)}
-                onArriveUnlock={() =>
-                  handleUnlockSpot(
-                    activeCompassSpot.id,
-                    activeCompassSpot.isUnlocked ? 'view_unlocked' : 'arrive',
-                  )
-                }
-                onGiveUpUnlock={() =>
-                  handleUnlockSpot(activeCompassSpot.id, 'give_up')
-                }
-              />
-            ) : (
+        {showSettingsView ? (
+          <SettingsPanel
+            settings={settings}
+            onUpdateSettings={handleUpdateSettings}
+            onBack={() => setShowSettingsView(false)}
+          />
+        ) : (
+          <>
+            {activeTab === 'explore' && (
+              <div>
+                {activeCompassSpot ? (
+                  <CompassView
+                    spot={activeCompassSpot}
+                    deviceHeadingDeg={deviceHeadingDeg}
+                    devicePitchDeg={devicePitchDeg}
+                    isDemoMode={isDemoMode && meta.enableDemoSimulator}
+                    hasLocationFix={
+                      (isDemoMode && meta.enableDemoSimulator) || hasGpsFix
+                    }
+                    gpsError={gpsError}
+                    onRetryGps={requestWebGpsFix}
+                    isUnlocking={isUnlocking}
+                    needsCompassPermission={needsCompassPermission}
+                    errorMessage={unlockError}
+                    onBack={() => {
+                      setSelectedCompassSpotId(null);
+                      setUnlockError(null);
+                    }}
+                    onRequestCompassPermission={() =>
+                      void handleRequestCompassPermission()
+                    }
+                    onDemoApproach={() => handleDemoApproach(activeCompassSpot.id)}
+                    onArriveUnlock={() =>
+                      handleUnlockSpot(
+                        activeCompassSpot.id,
+                        activeCompassSpot.visitStatus === 'visited'
+                          ? 'view_unlocked'
+                          : 'arrive',
+                      )
+                    }
+                    onGiveUpUnlock={() =>
+                      handleUnlockSpot(activeCompassSpot.id, 'give_up')
+                    }
+                  />
+                ) : (
               <div className="space-y-5">
                 <div className="bg-white rounded-3xl border border-sky-100 shadow-xs p-4 space-y-3">
                   <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
@@ -898,14 +1158,25 @@ export default function HomePage() {
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     {displayedSpots.slice(0, 80).map((spot) => {
                       const isVisited = spot.visitStatus === 'visited';
-                      const isGiveUp = spot.visitStatus === 'give_up';
+                      const badge = getVisitStatusBadge(
+                        spot.visitStatus,
+                        spot.selfDiscovered,
+                      );
 
                       return (
                         <div
                           key={spot.id}
-                          className={`rounded-2xl border p-4 transition flex items-center justify-between gap-3 ${
+                          onClick={() => {
+                            setUnlockError(null);
+                            if (spot.isUnlocked) {
+                              void handleUnlockSpot(spot.id, 'view_unlocked');
+                            } else {
+                              setSelectedCompassSpotId(spot.id);
+                            }
+                          }}
+                          className={`rounded-2xl border p-4 transition flex items-center justify-between gap-3 cursor-pointer ${
                             isVisited
-                              ? 'bg-sky-50/50 border-sky-200'
+                              ? 'bg-sky-50/50 border-sky-200 hover:border-sky-300'
                               : 'bg-white border-slate-200 hover:border-sky-300 shadow-2xs'
                           }`}
                         >
@@ -914,19 +1185,15 @@ export default function HomePage() {
                               <span className="text-[11px] font-bold text-slate-500">
                                 {spot.prefecture}
                               </span>
+                              <span
+                                className="text-[10px] font-extrabold px-2 py-0.5 rounded-full"
+                                style={{ backgroundColor: badge.bg, color: badge.fg }}
+                              >
+                                {badge.text}
+                              </span>
                               {spot.episodeCount > 1 && (
                                 <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700">
                                   {spot.episodeCount}シーン収録
-                                </span>
-                              )}
-                              {isVisited && (
-                                <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-sky-600 text-white">
-                                  {spot.selfDiscovered ? '🧭 自力達成' : '✓ 達成済'}
-                                </span>
-                              )}
-                              {isGiveUp && (
-                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-200 text-slate-600">
-                                  ギブアップ閲覧済
                                 </span>
                               )}
                             </div>
@@ -976,26 +1243,43 @@ export default function HomePage() {
                               {formatDistance(spot.distanceMeters)}
                             </div>
                             <div className="flex flex-col gap-1">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setUnlockError(null);
-                                  setSelectedCompassSpotId(spot.id);
-                                }}
-                                className="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1 cursor-pointer"
-                              >
-                                <Compass className="w-3.5 h-3.5" />
-                                コンパス
-                              </button>
-                              {spot.isUnlocked && (
+                              {spot.isUnlocked ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleUnlockSpot(spot.id, 'view_unlocked');
+                                    }}
+                                    className="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1 cursor-pointer"
+                                  >
+                                    詳細を見る
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setUnlockError(null);
+                                      setSelectedCompassSpotId(spot.id);
+                                    }}
+                                    className="px-3 py-1 rounded-xl bg-white border border-sky-200 text-sky-700 text-[11px] font-bold hover:bg-sky-50 inline-flex items-center justify-center gap-1 cursor-pointer"
+                                  >
+                                    <Compass className="w-3 h-3" />
+                                    コンパス
+                                  </button>
+                                </>
+                              ) : (
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    handleUnlockSpot(spot.id, 'view_unlocked')
-                                  }
-                                  className="px-3 py-1 rounded-xl bg-white border border-sky-200 text-sky-700 text-[11px] font-bold hover:bg-sky-50 cursor-pointer"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setUnlockError(null);
+                                    setSelectedCompassSpotId(spot.id);
+                                  }}
+                                  className="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1 cursor-pointer"
                                 >
-                                  詳細を見る
+                                  <Compass className="w-3.5 h-3.5" />
+                                  コンパス
                                 </button>
                               )}
                             </div>
@@ -1109,18 +1393,20 @@ export default function HomePage() {
         )}
 
         {activeTab === 'profile' && (
-          <ProfileSettingsPanel
+          <ProfilePanel
             currentUser={currentUser}
             settings={settings}
             visitBook={visitBook}
             totalSpotsCount={meta.totalSpots}
-            onUpdateSettings={handleUpdateSettings}
+            onOpenSettings={() => setShowSettingsView(true)}
             onOpenVisitedSpot={(spotId) =>
               handleUnlockSpot(spotId, 'view_unlocked')
             }
             onOpenAuthModal={() => setShowAuthModal(true)}
             onSignOut={handleSignOut}
           />
+        )}
+          </>
         )}
       </main>
 
@@ -1137,7 +1423,10 @@ export default function HomePage() {
           <button
             key={key}
             type="button"
-            onClick={() => setActiveTab(key)}
+            onClick={() => {
+              setActiveTab(key);
+              setShowSettingsView(false);
+            }}
             className={`flex flex-col items-center justify-center py-1 rounded-xl text-[11px] font-bold cursor-pointer ${
               activeTab === key ? 'text-sky-600' : 'text-slate-400'
             }`}
@@ -1155,6 +1444,13 @@ export default function HomePage() {
           visitEntry={visitBook[unlockedModalData.spot.id]}
           currentUser={currentUser}
           initialComments={unlockedModalData.comments}
+          nearbyUnvisitedSpots={unlockedModalData.nearbyUnvisitedSpots}
+          onOpenNearbyCompass={(nextSpotId) => {
+            setUnlockedModalData(null);
+            setUnlockError(null);
+            setSelectedCompassSpotId(nextSpotId);
+            setActiveTab('explore');
+          }}
           onClose={() => setUnlockedModalData(null)}
           onVisitUpdated={(updated) =>
             setVisitBook((prev) => ({ ...prev, [updated.spotId]: updated }))
@@ -1172,11 +1468,6 @@ export default function HomePage() {
           currentUser={currentUser}
           oauthProviders={meta.oauthProviders}
           onClose={() => setShowAuthModal(false)}
-          onAuthenticated={(user, visits) => {
-            setCurrentUser(user);
-            setSettings(user.settings);
-            setVisitBook(visits);
-          }}
         />
       )}
     </div>

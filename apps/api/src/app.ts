@@ -67,8 +67,29 @@ export interface ApiBindings {
 
 const SESSION_COOKIE_NAME = 'seichi_session';
 const OAUTH_GUEST_COOKIE_NAME = 'seichi_oauth_guest';
+const OAUTH_CLIENT_COOKIE_NAME = 'seichi_oauth_client';
+const OAUTH_REDIRECT_COOKIE_NAME = 'seichi_oauth_redirect';
 const BETTER_AUTH_COOKIE_NAME = 'better-auth.session_token';
+const BETTER_AUTH_SECURE_COOKIE_NAME = '__Secure-better-auth.session_token';
+const DEFAULT_MOBILE_OAUTH_REDIRECT = 'seichicompass://auth/callback';
 const SAFE_SPOT_ID_REGEX = /^[a-zA-Z0-9_-]{1,80}$/;
+
+export function resolveSafeMobileRedirect(raw?: string): string {
+  if (!raw) return DEFAULT_MOBILE_OAUTH_REDIRECT;
+  const clean = raw.trim().split('#')[0] ?? '';
+  if (
+    clean === DEFAULT_MOBILE_OAUTH_REDIRECT ||
+    clean.startsWith(`${DEFAULT_MOBILE_OAUTH_REDIRECT}?`)
+  ) {
+    return clean;
+  }
+  const isDev =
+    typeof process !== 'undefined' && process.env?.NODE_ENV === 'development';
+  if (isDev && clean.startsWith('exp://')) {
+    return clean;
+  }
+  return DEFAULT_MOBILE_OAUTH_REDIRECT;
+}
 
 // スライディングウィンドウ方式のインメモリレートリミッタ（DoS / Denial of Wallet 対策）
 const rateLimitWindows = new Map<string, { count: number; resetAt: number }>();
@@ -286,6 +307,7 @@ const SearchRequestSchema = z.object({
   maskLevel: MaskLevelSchema.default('normal'),
   tagVisibility: TagVisibilitySchema.default('all'),
   mapMode: MapModeSchema.default('treasure'),
+  excludeUnlocked: z.boolean().optional(),
 });
 
 function buildMaskedSpotSummary(params: {
@@ -520,83 +542,69 @@ export function createApiApp() {
         return c.json({ user, sessionToken, visits });
       })
 
+      .post('/auth/signup', async (c) => {
+        return c.json(
+          {
+            error:
+              'メール・パスワードでの登録は終了しました。Googleアカウントでログインしてください。',
+          },
+          410,
+        );
+      })
+
+      .post('/auth/signin', async (c) => {
+        return c.json(
+          {
+            error:
+              'メール・パスワードでのログインは終了しました。Googleアカウントでログインしてください。',
+          },
+          410,
+        );
+      })
+
+      // モバイル OAuth 完了後に元の匿名ゲスト記録・非公開写真を現アカウントへ引き継ぐ
       .post(
-        '/auth/signup',
-        zValidator(
-          'json',
-          z.object({
-            email: z.string().email().max(254),
-            password: z.string().min(8).max(100),
-            name: z.string().min(1).max(30),
-          }),
-        ),
+        '/auth/merge-guest',
+        zValidator('json', z.object({ guestSessionToken: z.string().min(1).max(300) })),
         async (c) => {
-          if (!checkRateLimit('auth_write', getClientIp(c), 15, 60_000)) {
-            return c.json({ error: 'リクエストが多すぎます。しばらく待ってから再試行してください' }, 429);
-          }
-          const repo = getRepo(c.env);
-          const currentToken = extractRequestToken(
-            c.req.header('Authorization'),
-            getCookie(c, SESSION_COOKIE_NAME),
-          );
-          const body = c.req.valid('json');
-          try {
-            const { user, sessionToken } = await repo.signUpOrLinkEmail({
-              currentSessionToken: currentToken,
-              ...body,
-            });
-            setCookie(c, SESSION_COOKIE_NAME, sessionToken, sessionCookieOptions(c));
-            const visits = await repo.getUserVisits(user.id);
-            return c.json({ user, sessionToken, visits });
-          } catch (err) {
+          if (!checkRateLimit('auth_merge', getClientIp(c), 15, 60_000)) {
             return c.json(
-              { error: err instanceof Error ? err.message : '登録に失敗しました' },
-              400,
+              { error: 'リクエストが多すぎます。しばらく待ってから再試行してください' },
+              429,
             );
           }
-        },
-      )
-
-      .post(
-        '/auth/signin',
-        zValidator(
-          'json',
-          z.object({
-            email: z.string().email().max(254),
-            password: z.string().min(1).max(100),
-          }),
-        ),
-        async (c) => {
-          if (!checkRateLimit('auth_write', getClientIp(c), 15, 60_000)) {
-            return c.json({ error: 'リクエストが多すぎます。しばらく待ってから再試行してください' }, 429);
+          const auth = await resolveCurrentUser(c);
+          if (!auth) return c.json({ error: 'Unauthorized' }, 401);
+          if (auth.user.isAnonymous) {
+            return c.json(
+              { error: 'ログイン済みアカウントでのみ引き継ぎが可能です' },
+              403,
+            );
           }
+
           const repo = getRepo(c.env);
-          const currentToken = extractRequestToken(
-            c.req.header('Authorization'),
-            getCookie(c, SESSION_COOKIE_NAME),
-          );
-          const body = c.req.valid('json');
-          try {
-            const { user, sessionToken, r2KeysToDelete } =
-              await repo.signInWithEmail({
-                currentSessionToken: currentToken,
-                ...body,
-              });
-            if (r2KeysToDelete && r2KeysToDelete.length > 0) {
+          const { guestSessionToken } = c.req.valid('json');
+          const guestUser = await repo.getUserBySessionToken(guestSessionToken);
+          let merged = false;
+
+          if (guestUser && guestUser.isAnonymous && guestUser.id !== auth.user.id) {
+            const { r2KeysToDelete } = await repo.mergeAnonymousUserData(
+              guestUser.id,
+              auth.user.id,
+            );
+            if (r2KeysToDelete.length > 0) {
               const album = getAlbum(c.env);
               for (const key of r2KeysToDelete) {
                 await album.deletePhoto(key).catch(() => {});
               }
             }
-            setCookie(c, SESSION_COOKIE_NAME, sessionToken, sessionCookieOptions(c));
-            const visits = await repo.getUserVisits(user.id);
-            return c.json({ user, sessionToken, visits });
-          } catch (err) {
-            return c.json(
-              { error: err instanceof Error ? err.message : 'ログインに失敗しました' },
-              401,
-            );
+            merged = true;
           }
+
+          const refreshedUser =
+            (await repo.getUserBySessionToken(auth.token)) ?? auth.user;
+          const visits = await repo.getUserVisits(auth.user.id);
+          return c.json({ user: refreshedUser, visits, merged });
         },
       )
 
@@ -607,13 +615,24 @@ export function createApiApp() {
           getCookie(c, SESSION_COOKIE_NAME),
         );
         if (token) await repo.signOutSession(token);
-        deleteCookie(c, SESSION_COOKIE_NAME, { path: '/' });
+        const isHttps = isSecureRequest(c);
+        deleteCookie(c, SESSION_COOKIE_NAME, { path: '/', secure: isHttps });
         deleteCookie(c, BETTER_AUTH_COOKIE_NAME, { path: '/' });
+        deleteCookie(c, BETTER_AUTH_SECURE_COOKIE_NAME, {
+          path: '/',
+          secure: true,
+        });
         return c.json({ ok: true });
       })
 
-      // OAuth ソーシャルログイン開始（現在のゲストトークンを一時保管してから Better Auth 認可URLへリダイレクト）
+      // OAuth ソーシャルログイン開始（Web / Mobile 両対応・ゲスト引き継ぎまたはモバイルリダイレクト先をCookie保管）
       .get('/auth/oauth-start/:provider', async (c) => {
+        if (!checkRateLimit('oauth_start', getClientIp(c), 20, 60_000)) {
+          return c.json(
+            { error: 'リクエストが多すぎます。しばらく待ってから再試行してください' },
+            429,
+          );
+        }
         if (c.req.header('Sec-Fetch-Site') === 'cross-site') {
           return c.json({ error: 'Cross-site OAuth initiation forbidden' }, 403);
         }
@@ -632,21 +651,44 @@ export function createApiApp() {
           );
         }
 
-        const currentGuestToken = getCookie(c, SESSION_COOKIE_NAME);
-        const guestCookieHeader = currentGuestToken
-          ? `${OAUTH_GUEST_COOKIE_NAME}=${encodeURIComponent(currentGuestToken)}; Path=/; Max-Age=600; HttpOnly; SameSite=Lax${isSecureRequest(c) ? '; Secure' : ''}`
-          : null;
+        const clientMode = c.req.query('client') === 'mobile' ? 'mobile' : 'web';
+        const mobileRedirect = resolveSafeMobileRedirect(c.req.query('redirect_uri'));
+        const secureAttr = isSecureRequest(c) ? '; Secure' : '';
+
+        const extraCookies: string[] = [];
+        if (clientMode === 'mobile') {
+          extraCookies.push(
+            `${OAUTH_CLIENT_COOKIE_NAME}=mobile; Path=/; Max-Age=600; HttpOnly; SameSite=Lax${secureAttr}`,
+          );
+          extraCookies.push(
+            `${OAUTH_REDIRECT_COOKIE_NAME}=${encodeURIComponent(mobileRedirect)}; Path=/; Max-Age=600; HttpOnly; SameSite=Lax${secureAttr}`,
+          );
+        } else {
+          extraCookies.push(
+            `${OAUTH_CLIENT_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${secureAttr}`,
+          );
+          extraCookies.push(
+            `${OAUTH_REDIRECT_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${secureAttr}`,
+          );
+          const currentGuestToken = getCookie(c, SESSION_COOKIE_NAME);
+          if (currentGuestToken) {
+            extraCookies.push(
+              `${OAUTH_GUEST_COOKIE_NAME}=${encodeURIComponent(currentGuestToken)}; Path=/; Max-Age=600; HttpOnly; SameSite=Lax${secureAttr}`,
+            );
+          }
+        }
 
         const socialRes = await auth.api.signInSocial({
           body: {
             provider,
             callbackURL: '/api/auth/oauth-bridge',
+            errorCallbackURL: '/api/auth/oauth-bridge',
           },
           headers: c.req.raw.headers,
           asResponse: true,
         });
 
-        // Better Auth の state Cookie とゲスト引き継ぎ Cookie の両方を維持したまま認可画面へ 302 リダイレクト
+        // Better Auth の state Cookie と引き継ぎ/モバイルCookie の両方を維持したまま認可画面へ 302 リダイレクト
         const bodyData = (await socialRes
           .clone()
           .json()
@@ -655,15 +697,17 @@ export function createApiApp() {
           const headers = new Headers(socialRes.headers);
           headers.delete('content-length');
           headers.delete('content-type');
-          if (guestCookieHeader) {
-            headers.append('Set-Cookie', guestCookieHeader);
+          for (const ck of extraCookies) {
+            headers.append('Set-Cookie', ck);
           }
           headers.set('Location', bodyData.url);
           return new Response(null, { status: 302, headers });
         }
-        if (guestCookieHeader) {
+        if (extraCookies.length > 0) {
           const headers = new Headers(socialRes.headers);
-          headers.append('Set-Cookie', guestCookieHeader);
+          for (const ck of extraCookies) {
+            headers.append('Set-Cookie', ck);
+          }
           return new Response(socialRes.body, {
             status: socialRes.status,
             headers,
@@ -672,19 +716,60 @@ export function createApiApp() {
         return socialRes;
       })
 
-      // OAuth コールバック完了ブリッジ（ゲスト記録・R2写真を自動マージして seichi_session を発行）
+      // OAuth コールバック完了ブリッジ（Webはゲストマージ＋Cookie発行、Mobileはフラグメントでトークン返却）
       .get('/auth/oauth-bridge', async (c) => {
+        const oauthClient = getCookie(c, OAUTH_CLIENT_COOKIE_NAME);
+        const oauthRedirect = resolveSafeMobileRedirect(
+          getCookie(c, OAUTH_REDIRECT_COOKIE_NAME),
+        );
+        deleteCookie(c, OAUTH_CLIENT_COOKIE_NAME, { path: '/' });
+        deleteCookie(c, OAUTH_REDIRECT_COOKIE_NAME, { path: '/' });
+
+        const oauthError = c.req.query('error');
+        if (oauthError) {
+          deleteCookie(c, OAUTH_GUEST_COOKIE_NAME, { path: '/' });
+          return c.redirect(
+            oauthClient === 'mobile'
+              ? `${oauthRedirect}#error=${encodeURIComponent(oauthError)}`
+              : `/?auth_error=${encodeURIComponent(oauthError)}`,
+          );
+        }
+
         const auth = buildBetterAuthFromEnv(c.env);
-        if (!auth) return c.redirect('/');
+        if (!auth) {
+          deleteCookie(c, OAUTH_GUEST_COOKIE_NAME, { path: '/' });
+          return c.redirect(
+            oauthClient === 'mobile'
+              ? `${oauthRedirect}#error=oauth_unconfigured`
+              : '/?auth_error=oauth_unconfigured',
+          );
+        }
 
         const baSession = await auth.api.getSession({
           headers: c.req.raw.headers,
         });
         if (!baSession?.user?.id) {
-          return c.redirect('/');
+          deleteCookie(c, OAUTH_GUEST_COOKIE_NAME, { path: '/' });
+          return c.redirect(
+            oauthClient === 'mobile'
+              ? `${oauthRedirect}#error=auth_failed`
+              : '/?auth_error=auth_failed',
+          );
         }
 
         const repo = getRepo(c.env);
+        const issued = await repo.issueSessionForUser(baSession.user.id);
+
+        if (oauthClient === 'mobile') {
+          deleteCookie(c, OAUTH_GUEST_COOKIE_NAME, { path: '/' });
+          if (!issued) {
+            return c.redirect(`${oauthRedirect}#error=session_failed`);
+          }
+          return c.redirect(
+            `${oauthRedirect}#sessionToken=${encodeURIComponent(issued.sessionToken)}`,
+          );
+        }
+
         const guestToken = getCookie(c, OAUTH_GUEST_COOKIE_NAME);
         if (guestToken) {
           const guestUser = await repo.getUserBySessionToken(guestToken);
@@ -703,7 +788,6 @@ export function createApiApp() {
           deleteCookie(c, OAUTH_GUEST_COOKIE_NAME, { path: '/' });
         }
 
-        const issued = await repo.issueSessionForUser(baSession.user.id);
         if (issued) {
           setCookie(
             c,
@@ -775,6 +859,10 @@ export function createApiApp() {
         const userVisits = auth ? await repo.getUserVisits(auth.user.id) : {};
         const body = c.req.valid('json');
 
+        const queryLimit = body.excludeUnlocked
+          ? Math.min(1500, body.limit + Object.keys(userVisits).length + 50)
+          : body.limit;
+
         const results = await repo.querySpots({
           lat: body.lat,
           lng: body.lng,
@@ -783,10 +871,14 @@ export function createApiApp() {
           mediaCategory: body.mediaCategory,
           prefecture: body.prefecture || undefined,
           tagQuery: body.tagQuery || undefined,
-          limit: body.limit,
+          limit: queryLimit,
         });
 
-        const summaries: MaskedSpotSummary[] = results.map(
+        const filteredResults = body.excludeUnlocked
+          ? results.filter(({ spot }) => !userVisits[spot.id]).slice(0, body.limit)
+          : results;
+
+        const summaries: MaskedSpotSummary[] = filteredResults.map(
           ({ spot, distanceMeters }) =>
             buildMaskedSpotSummary({
               spot,
@@ -902,9 +994,14 @@ export function createApiApp() {
         }
         const spot = await getRepo(c.env).getSpotById(c.req.param('id'));
         if (!spot) return c.json({ error: 'Spot not found' }, 404);
+        const targetMeters = Math.max(
+          8,
+          Math.min(20, Math.floor(spot.arrivalRadiusMeters * 0.4)),
+        );
+        const dLat = targetMeters / 111320;
         return c.json({
-          lat: Number((spot.lat - 0.00025).toFixed(6)),
-          lng: Number((spot.lng - 0.00025).toFixed(6)),
+          lat: Number((spot.lat - dLat).toFixed(6)),
+          lng: spot.lng,
         });
       })
 
@@ -985,12 +1082,45 @@ export function createApiApp() {
             });
           }
 
+          const updatedVisits = visit
+            ? { ...existingVisits, [spotId]: visit }
+            : existingVisits;
+          const nearbyLimit = Math.min(
+            1500,
+            25 + Object.keys(updatedVisits).length,
+          );
+          const nearbyRows = await repo.querySpots({
+            lat: spot.lat,
+            lng: spot.lng,
+            limit: nearbyLimit,
+          });
+          const nearbyUnvisitedSpots: MaskedSpotSummary[] = nearbyRows
+            .filter(
+              ({ spot: s, distanceMeters: d }) =>
+                s.id !== spotId && !updatedVisits[s.id] && d <= 1000,
+            )
+            .slice(0, 4)
+            .map(({ spot: s, distanceMeters: d }) =>
+              buildMaskedSpotSummary({
+                spot: s,
+                distanceMeters: d,
+                userLat: spot.lat,
+                userLng: spot.lng,
+                visitRecord: undefined,
+                maskLevel: user.settings.maskLevel,
+                tagVisibility: user.settings.tagVisibility,
+                mapMode: body.mapMode,
+                notificationMembers: user.settings.notificationMembers,
+              }),
+            );
+
           const comments = await repo.getPublicCommentsForSpot(spotId, user.id);
           return c.json({
             spot,
             visit,
             comments,
             distanceMeters,
+            nearbyUnvisitedSpots,
           });
         },
       )
@@ -1077,9 +1207,18 @@ export function createApiApp() {
             }
             return c.json({ visit: updated });
           } catch (err) {
+            const msg = err instanceof Error ? err.message : '';
+            const isClientValidation =
+              msg.includes('対応していない画像形式') ||
+              msg.includes('画像サイズは5MB以下') ||
+              msg.includes('マジックバイト');
             return c.json(
-              { error: err instanceof Error ? err.message : '画像保存に失敗しました' },
-              400,
+              {
+                error: isClientValidation
+                  ? msg
+                  : '画像の保存に失敗しました。しばらくしてから再度お試しください',
+              },
+              isClientValidation ? 400 : 500,
             );
           }
         },

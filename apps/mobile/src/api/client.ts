@@ -110,30 +110,26 @@ export const mobileApi = {
     return data;
   },
 
-  async signUpEmail(payload: {
-    email: string;
-    password: string;
-    name: string;
-  }): Promise<SessionResponse> {
-    const data = await apiRequest<SessionResponse>('/auth/signup', {
-      method: 'POST',
-      body: JSON.stringify(payload),
+  getMobileOAuthStartUrl(
+    provider: 'google' | 'twitter' | 'apple',
+    redirectUri: string,
+  ): string {
+    const qs = new URLSearchParams({
+      client: 'mobile',
+      redirect_uri: redirectUri,
     });
-    await saveSessionToken(data.sessionToken);
-    return data;
+    return `${API_BASE_URL}/auth/oauth-start/${provider}?${qs.toString()}`;
   },
 
-  async signInEmail(payload: {
-    email: string;
-    password: string;
-  }): Promise<SessionResponse> {
-    const data = await apiRequest<SessionResponse>('/auth/signin', {
+  mergeGuestSession: (guestSessionToken: string) =>
+    apiRequest<{
+      user: AuthUser;
+      visits: Record<string, VisitRecord>;
+      merged: boolean;
+    }>('/auth/merge-guest', {
       method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    await saveSessionToken(data.sessionToken);
-    return data;
-  },
+      body: JSON.stringify({ guestSessionToken }),
+    }),
 
   async signOut(): Promise<void> {
     await apiRequest<{ ok: boolean }>('/auth/signout', {
@@ -162,6 +158,7 @@ export const mobileApi = {
     maskLevel?: MaskLevel;
     tagVisibility?: TagVisibility;
     mapMode?: MapMode;
+    excludeUnlocked?: boolean;
   }) =>
     apiRequest<{ spots: MaskedSpotSummary[] }>('/spots/search', {
       method: 'POST',
@@ -220,6 +217,7 @@ export const mobileApi = {
       visit?: VisitRecord;
       comments: SpotComment[];
       distanceMeters: number;
+      nearbyUnvisitedSpots?: MaskedSpotSummary[];
     }>(`/spots/${encodeURIComponent(spotId)}/unlock`, {
       method: 'POST',
       body: JSON.stringify(payload),

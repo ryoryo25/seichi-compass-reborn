@@ -91,7 +91,7 @@ export const spots = pgTable(
     /** PostGIS Point(lng, lat) SRID 4326 — ST_DWithin や <-> GiST近傍検索に使用 */
     location: geometry('location', { type: 'point', mode: 'xy', srid: 4326 }).notNull(),
     prefecture: text('prefecture').notNull(),
-    arrivalRadiusMeters: integer('arrival_radius_meters').notNull().default(80),
+    arrivalRadiusMeters: integer('arrival_radius_meters').notNull().default(40),
     createdBy: text('created_by').references(() => users.id, { onDelete: 'set null' }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },

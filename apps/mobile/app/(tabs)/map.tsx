@@ -1,6 +1,10 @@
-import { formatDistance, RADAR_CIRCLE_RADIUS_METERS } from '@seichi/shared';
+import {
+  formatDistance,
+  getVisitStatusBadge,
+  RADAR_CIRCLE_RADIUS_METERS,
+} from '@seichi/shared';
 import { useRouter } from 'expo-router';
-import { Fragment } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import MapView, { Circle, Marker } from 'react-native-maps';
 import { useApp } from '@/context/AppContext.tsx';
@@ -8,8 +12,17 @@ import { useApp } from '@/context/AppContext.tsx';
 export default function RadarMapScreen() {
   const router = useRouter();
   const { coords, spots, settings, updateSettings } = useApp();
+  const [selectedSpotId, setSelectedSpotId] = useState<string | null>(null);
+  const selectedSpot = useMemo(
+    () =>
+      selectedSpotId
+        ? (spots.find((s) => s.id === selectedSpotId) ?? null)
+        : null,
+    [selectedSpotId, spots],
+  );
 
   const toggleMapMode = (mode: 'treasure' | 'standard') => {
+    setSelectedSpotId(null);
     void updateSettings({ ...settings, mapMode: mode });
   };
 
@@ -53,14 +66,19 @@ export default function RadarMapScreen() {
         </View>
         <Text style={styles.legendText}>
           {settings.mapMode === 'treasure'
-            ? '未訪問は約420mのぼかしレーダー円のみ表示・訪問済は正確なピンを表示'
-            : '全聖地の正確なピンを表示（到着しても自力発見バッジは対象外）'}
+            ? '宝探しモード：正確なピンは達成済みのみ表示し、未発見は約420mのぼかし円で表示します'
+            : '通常マップモード：全聖地の正確なピンを表示（到着しても自力発見バッジは対象外）'}
         </Text>
       </View>
 
       <MapView
         style={styles.map}
         showsUserLocation
+        onPress={(e) => {
+          if (e.nativeEvent.action !== 'marker-press') {
+            setSelectedSpotId(null);
+          }
+        }}
         initialRegion={{
           latitude: coords.lat,
           longitude: coords.lng,
@@ -91,9 +109,14 @@ export default function RadarMapScreen() {
                 }}
                 pinColor={pinColor}
                 title={spot.displayTitle}
-                description={`${spot.prefecture}・${formatDistance(spot.distanceMeters)}（タップでコンパス誘導）`}
+                description={`${spot.prefecture}・${formatDistance(spot.distanceMeters)}（${spot.isUnlocked ? 'タップで詳細を開く' : 'タップでコンパス誘導'}）`}
+                onPress={() => setSelectedSpotId(spot.id)}
                 onCalloutPress={() =>
-                  router.push(`/compass/${encodeURIComponent(spot.id)}`)
+                  router.push(
+                    spot.isUnlocked
+                      ? `/spot/${encodeURIComponent(spot.id)}`
+                      : `/compass/${encodeURIComponent(spot.id)}`,
+                  )
                 }
               />
             );
@@ -133,6 +156,90 @@ export default function RadarMapScreen() {
           );
         })}
       </MapView>
+
+      {selectedSpot && (
+        <View style={styles.previewCard}>
+          <View style={styles.previewHeader}>
+            <View style={styles.previewBadges}>
+              <Text style={styles.previewPrefBadge}>
+                {selectedSpot.prefecture}
+              </Text>
+              {(() => {
+                const badge = getVisitStatusBadge(
+                  selectedSpot.visitStatus,
+                  selectedSpot.selfDiscovered,
+                );
+                return (
+                  <View
+                    style={[
+                      styles.previewStatusBadge,
+                      { backgroundColor: badge.bg },
+                    ]}
+                  >
+                    <Text
+                      style={[styles.previewStatusText, { color: badge.fg }]}
+                    >
+                      {badge.text}
+                    </Text>
+                  </View>
+                );
+              })()}
+              <Text style={styles.previewDistText}>
+                {formatDistance(selectedSpot.distanceMeters)}
+              </Text>
+            </View>
+            <Pressable
+              onPress={() => setSelectedSpotId(null)}
+              hitSlop={8}
+              accessibilityLabel="プレビューを閉じる"
+            >
+              <Text style={styles.previewCloseText}>×</Text>
+            </Pressable>
+          </View>
+
+          <Text style={styles.previewTitle} numberOfLines={2}>
+            {selectedSpot.displayTitle}
+          </Text>
+
+          <View style={styles.previewActions}>
+            {selectedSpot.isUnlocked ? (
+              <>
+                <Pressable
+                  style={styles.previewPrimaryBtn}
+                  onPress={() =>
+                    router.push(
+                      `/spot/${encodeURIComponent(selectedSpot.id)}`,
+                    )
+                  }
+                >
+                  <Text style={styles.previewPrimaryBtnText}>詳細を見る</Text>
+                </Pressable>
+                <Pressable
+                  style={styles.previewSecondaryBtn}
+                  onPress={() =>
+                    router.push(
+                      `/compass/${encodeURIComponent(selectedSpot.id)}?forceCompass=1`,
+                    )
+                  }
+                >
+                  <Text style={styles.previewSecondaryBtnText}>🧭 コンパス</Text>
+                </Pressable>
+              </>
+            ) : (
+              <Pressable
+                style={styles.previewPrimaryBtn}
+                onPress={() =>
+                  router.push(`/compass/${encodeURIComponent(selectedSpot.id)}`)
+                }
+              >
+                <Text style={styles.previewPrimaryBtnText}>
+                  🧭 コンパスで探索
+                </Text>
+              </Pressable>
+            )}
+          </View>
+        </View>
+      )}
     </View>
   );
 }
@@ -180,6 +287,90 @@ const styles = StyleSheet.create({
   radarAreaBadgeText: {
     color: '#ffffff',
     fontSize: 10,
+    fontWeight: '800',
+  },
+  previewCard: {
+    position: 'absolute',
+    left: 14,
+    right: 14,
+    bottom: 16,
+    backgroundColor: '#ffffff',
+    borderRadius: 16,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: '#e0f2fe',
+    shadowColor: '#0f172a',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.14,
+    shadowRadius: 12,
+    elevation: 8,
+  },
+  previewHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 6,
+  },
+  previewBadges: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flex: 1,
+  },
+  previewPrefBadge: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#0369a1',
+    backgroundColor: '#e0f2fe',
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  previewStatusBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  previewStatusText: { fontSize: 11, fontWeight: '800' },
+  previewDistText: { fontSize: 12, fontWeight: '800', color: '#0284c7' },
+  previewCloseText: {
+    fontSize: 20,
+    fontWeight: '700',
+    color: '#64748b',
+    paddingHorizontal: 4,
+    lineHeight: 22,
+  },
+  previewTitle: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: '#0f172a',
+    marginBottom: 10,
+  },
+  previewActions: { flexDirection: 'row', gap: 8 },
+  previewPrimaryBtn: {
+    flex: 1,
+    backgroundColor: '#0284c7',
+    paddingVertical: 10,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  previewPrimaryBtnText: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  previewSecondaryBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#bae6fd',
+    backgroundColor: '#f0f9ff',
+    alignItems: 'center',
+  },
+  previewSecondaryBtnText: {
+    color: '#0369a1',
+    fontSize: 13,
     fontWeight: '800',
   },
 });

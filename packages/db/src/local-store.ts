@@ -29,6 +29,36 @@ import type {
   StoredPhotoObject,
 } from './repository.ts';
 
+function extractPhotoVersion(r2Key?: string | null): string | undefined {
+  if (!r2Key) return undefined;
+  const match = r2Key.match(/_(\d+)\.[a-z0-9]+$/i);
+  if (match?.[1]) return match[1];
+  let hash = 0;
+  for (let i = 0; i < r2Key.length; i++) {
+    hash = (hash * 31 + r2Key.charCodeAt(i)) >>> 0;
+  }
+  return hash.toString(36);
+}
+
+function isDefaultExplorerSettings(
+  s?: ExplorerSettings | null,
+  publicProfileStatsOverride?: boolean,
+): boolean {
+  if (publicProfileStatsOverride === false) return false;
+  if (!s) return true;
+  return (
+    s.maskLevel === 'normal' &&
+    s.tagVisibility === 'all' &&
+    s.mapMode === 'treasure' &&
+    s.notificationMode === 'power_save' &&
+    s.notificationRadiusMeters === 300 &&
+    s.notificationCooldownHours === 24 &&
+    (s.notificationMembers?.length ?? 0) === 0 &&
+    s.publicProfileStats !== false &&
+    s.defaultPublicComment !== false
+  );
+}
+
 function getLocalPaths() {
   const baseDir =
     typeof import.meta?.url === 'string' && import.meta.url.startsWith('file:')
@@ -490,6 +520,55 @@ export class LocalPersistenceRepository implements SeichiRepository {
       }
     }
     delete this.state!.visitsByUser[fromGuestUserId];
+
+    const guestUser = this.state!.users[fromGuestUserId];
+    const targetUser = this.state!.users[toUserId];
+    if (
+      guestUser &&
+      targetUser &&
+      isDefaultExplorerSettings(
+        targetUser.settings,
+        targetUser.publicProfileStats,
+      )
+    ) {
+      const guestParsed = ExplorerSettingsSchema.parse({
+        ...guestUser.settings,
+        publicProfileStats: guestUser.publicProfileStats,
+      });
+      const guestHasCustomName =
+        Boolean(guestParsed.nickname?.trim()) &&
+        guestParsed.nickname.trim() !== 'おひさま探索者';
+      const guestHasCustomSettings =
+        !isDefaultExplorerSettings(
+          guestParsed,
+          guestUser.publicProfileStats,
+        ) || guestHasCustomName;
+
+      if (guestHasCustomSettings) {
+        const targetEffectiveName = (
+          (targetUser.settings?.nickname &&
+          targetUser.settings.nickname !== 'おひさま探索者'
+            ? targetUser.settings.nickname
+            : targetUser.name) ?? ''
+        ).trim();
+        const hasCustomTargetName =
+          targetEffectiveName.length > 0 &&
+          targetEffectiveName !== 'おひさま探索者';
+        const mergedNickname = hasCustomTargetName
+          ? targetEffectiveName
+          : guestHasCustomName
+            ? guestParsed.nickname.trim()
+            : 'おひさま探索者';
+        const mergedSettings = ExplorerSettingsSchema.parse({
+          ...guestParsed,
+          nickname: mergedNickname,
+        });
+        targetUser.settings = mergedSettings;
+        targetUser.name = mergedNickname;
+        targetUser.publicProfileStats = mergedSettings.publicProfileStats;
+      }
+    }
+
     if (this.state!.users[fromGuestUserId]?.isAnonymous) {
       delete this.state!.users[fromGuestUserId];
     }
@@ -959,6 +1038,7 @@ export class LocalPersistenceRepository implements SeichiRepository {
         selfDiscovered: v.selfDiscovered,
         privateMemo: v.privateMemo,
         hasPrivatePhoto: Boolean(v.privatePhotoR2Key),
+        privatePhotoVersion: extractPhotoVersion(v.privatePhotoR2Key),
         visitedAt: v.visitedAt,
       };
     }
@@ -992,6 +1072,7 @@ export class LocalPersistenceRepository implements SeichiRepository {
         selfDiscovered: existing.selfDiscovered,
         privateMemo: existing.privateMemo,
         hasPrivatePhoto: Boolean(existing.privatePhotoR2Key),
+        privatePhotoVersion: extractPhotoVersion(existing.privatePhotoR2Key),
         visitedAt: existing.visitedAt,
       };
     }
@@ -1028,6 +1109,7 @@ export class LocalPersistenceRepository implements SeichiRepository {
     if (params.privatePhotoR2Key !== undefined) {
       target.privatePhotoR2Key = params.privatePhotoR2Key;
       target.hasPrivatePhoto = Boolean(params.privatePhotoR2Key);
+      target.privatePhotoVersion = extractPhotoVersion(params.privatePhotoR2Key);
     }
     if (params.privatePhotoMime !== undefined) {
       target.privatePhotoMime = params.privatePhotoMime;
@@ -1043,6 +1125,7 @@ export class LocalPersistenceRepository implements SeichiRepository {
       selfDiscovered: target.selfDiscovered,
       privateMemo: target.privateMemo,
       hasPrivatePhoto: Boolean(target.privatePhotoR2Key),
+      privatePhotoVersion: extractPhotoVersion(target.privatePhotoR2Key),
       visitedAt: target.visitedAt,
     };
   }

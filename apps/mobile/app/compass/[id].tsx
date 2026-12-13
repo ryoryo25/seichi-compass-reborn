@@ -18,7 +18,7 @@ import {
   Text,
   View,
 } from 'react-native';
-import { mobileApi } from '@/api/client.ts';
+import { mobileApi, primeUnlockedSpotDetail } from '@/api/client.ts';
 import { useApp } from '@/context/AppContext.tsx';
 
 // SeichiCompass-Android (CompassFragment.kt) の historySize = 10 移動平均フィルタを再現
@@ -235,16 +235,25 @@ export default function NativeCompassScreen() {
       setBusy(true);
       try {
         const targetPos = overridePos ?? livePos;
-        await mobileApi.unlockSpot(spotId, {
+        const res = await mobileApi.unlockSpot(spotId, {
           userLat: targetPos.lat,
           userLng: targetPos.lng,
           mode,
           mapMode: settings.mapMode,
         });
-        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-        await reloadSession();
-        await refreshSpots();
-        router.replace(`/spot/${encodeURIComponent(spotId)}?justArrived=1`);
+        primeUnlockedSpotDetail(spotId, res);
+        if (mode !== 'arrive') {
+          void Haptics.notificationAsync(
+            Haptics.NotificationFeedbackType.Success,
+          ).catch(() => {});
+        }
+        void reloadSession().catch(() => {});
+        void refreshSpots().catch(() => {});
+        router.replace(
+          mode === 'arrive'
+            ? `/spot/${encodeURIComponent(spotId)}?justArrived=1`
+            : `/spot/${encodeURIComponent(spotId)}`,
+        );
       } catch (err) {
         autoUnlockTriggeredRef.current = false;
         if (!overridePos) {
@@ -282,12 +291,6 @@ export default function NativeCompassScreen() {
         }
 
         if (res.distanceMeters <= res.arrivalRadiusMeters) {
-          if (!hapticArrivedRef.current) {
-            hapticArrivedRef.current = true;
-            void Haptics.notificationAsync(
-              Haptics.NotificationFeedbackType.Success,
-            );
-          }
           // 未達成スポット（未訪問またはギブアップ閲覧）が到着圏内に入ったら自動で達成解禁して詳細へ遷移
           if (
             existingVisit?.status !== 'visited' &&
@@ -295,6 +298,11 @@ export default function NativeCompassScreen() {
           ) {
             autoUnlockTriggeredRef.current = true;
             void handleUnlock('arrive', { lat, lng });
+          } else if (!hapticArrivedRef.current) {
+            hapticArrivedRef.current = true;
+            void Haptics.notificationAsync(
+              Haptics.NotificationFeedbackType.Success,
+            );
           }
         }
       } catch {

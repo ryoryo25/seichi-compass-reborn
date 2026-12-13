@@ -25,6 +25,38 @@ export type {
   ResolvedLocationResponse,
 };
 
+export interface UnlockedSpotDetailPayload {
+  spot: Spot;
+  visit?: VisitRecord;
+  comments: SpotComment[];
+  distanceMeters: number;
+  nearbyUnvisitedSpots?: MaskedSpotSummary[];
+}
+
+const unlockedSpotCache = new Map<
+  string,
+  { payload: UnlockedSpotDetailPayload; expiresAt: number }
+>();
+
+export function primeUnlockedSpotDetail(
+  spotId: string,
+  payload: UnlockedSpotDetailPayload,
+): void {
+  unlockedSpotCache.set(spotId, {
+    payload,
+    expiresAt: Date.now() + 15_000,
+  });
+}
+
+export function consumeUnlockedSpotDetail(
+  spotId: string,
+): UnlockedSpotDetailPayload | null {
+  const entry = unlockedSpotCache.get(spotId);
+  unlockedSpotCache.delete(spotId);
+  if (!entry || entry.expiresAt < Date.now()) return null;
+  return entry.payload;
+}
+
 const SESSION_TOKEN_KEY = 'seichi_bearer_token_v1';
 
 function resolveDefaultApiBaseUrl(): string {

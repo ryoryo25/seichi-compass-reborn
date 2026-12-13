@@ -43,3 +43,37 @@ body {
 .animate-arrived-glow {
   animation: arrived-glow 1.8s ease-in-out infinite;
 }
+
+@keyframes celebration-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.65) translateY(16px);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.04) translateY(-2px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes celebration-ring {
+  0% {
+    transform: scale(0.4);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(2.8);
+    opacity: 0;
+  }
+}
+
+.animate-celebration-pop {
+  animation: celebration-pop 0.45s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-celebration-ring {
+  animation: celebration-ring 0.9s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}

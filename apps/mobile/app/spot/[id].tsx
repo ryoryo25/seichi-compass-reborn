@@ -6,7 +6,7 @@ import {
   type VisitRecord,
 } from '@seichi/shared';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -18,7 +18,8 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { mobileApi } from '@/api/client.ts';
+import { consumeUnlockedSpotDetail, mobileApi } from '@/api/client.ts';
+import { ArrivalCelebration } from '@/components/ArrivalCelebration.tsx';
 import { SpotDetailContent } from '@/components/SpotDetailContent.tsx';
 import { useApp } from '@/context/AppContext.tsx';
 
@@ -42,6 +43,8 @@ export default function UnlockedSpotDetailScreen() {
   >([]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [showCelebration, setShowCelebration] = useState(false);
+  const celebrationShownRef = useRef(false);
 
   const coordsRef = useRef(coords);
   coordsRef.current = coords;
@@ -55,6 +58,17 @@ export default function UnlockedSpotDetailScreen() {
   useEffect(() => {
     if (!spotId || loadedSpotIdRef.current === spotId) return;
     loadedSpotIdRef.current = spotId;
+
+    const primed = consumeUnlockedSpotDetail(spotId);
+    if (primed) {
+      setSpot(primed.spot);
+      setVisitRecord(primed.visit ?? visitsRef.current[spotId]);
+      setComments(primed.comments);
+      setNearbyUnvisitedSpots(primed.nearbyUnvisitedSpots ?? []);
+      setErrorMsg(null);
+      setLoading(false);
+      return;
+    }
 
     let cancelled = false;
     setLoading(true);
@@ -90,6 +104,22 @@ export default function UnlockedSpotDetailScreen() {
       cancelled = true;
     };
   }, [spotId]);
+
+  useEffect(() => {
+    if (
+      justArrived === '1' &&
+      spot &&
+      !loading &&
+      !celebrationShownRef.current
+    ) {
+      celebrationShownRef.current = true;
+      setShowCelebration(true);
+    }
+  }, [justArrived, spot, loading]);
+
+  const handleCelebrationFinish = useCallback(() => {
+    setShowCelebration(false);
+  }, []);
 
   if (loading) {
     return (
@@ -193,6 +223,13 @@ export default function UnlockedSpotDetailScreen() {
           onVisitUpdated={setVisitRecord}
         />
       </ScrollView>
+      <ArrivalCelebration
+        visible={showCelebration}
+        spotTitle={spot.title}
+        prefecture={spot.prefecture}
+        selfDiscovered={Boolean(visitRecord?.selfDiscovered)}
+        onFinish={handleCelebrationFinish}
+      />
     </KeyboardAvoidingView>
   );
 }

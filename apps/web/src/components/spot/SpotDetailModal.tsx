@@ -3,7 +3,9 @@
 import {
   ALBUM_COPY,
   type AuthUser,
+  canSubmitPrivateMemo,
   formatDistance,
+  hasSavedPrivateMemo,
   MEDIA_CATEGORY_META,
   type MaskedSpotSummary,
   type Spot,
@@ -27,7 +29,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { compressImageToDataUrl } from '@/lib/storage';
 
 export interface SpotDetailModalProps {
@@ -54,6 +56,10 @@ export function SpotDetailModal({
   onSpotDeleted,
 }: SpotDetailModalProps) {
   const [memo, setMemo] = useState(visitEntry?.privateMemo ?? '');
+
+  useEffect(() => {
+    setMemo(visitEntry?.privateMemo ?? '');
+  }, [spot.id, visitEntry?.privateMemo]);
   const [photoCacheBust, setPhotoCacheBust] = useState(() => Date.now());
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [savingMemo, setSavingMemo] = useState(false);
@@ -76,7 +82,8 @@ export function SpotDetailModal({
   const [photoLightboxOpen, setPhotoLightboxOpen] = useState(false);
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const input = e.currentTarget;
+    const file = input.files?.[0];
     if (!file) return;
     setUploadingPhoto(true);
     try {
@@ -98,11 +105,17 @@ export function SpotDetailModal({
     } catch (err) {
       alert(err instanceof Error ? err.message : '画像の処理に失敗しました');
     } finally {
+      input.value = '';
       setUploadingPhoto(false);
     }
   };
 
+  const hasExistingMemo = hasSavedPrivateMemo(visitEntry?.privateMemo);
+  const canSubmitMemo = canSubmitPrivateMemo(memo, visitEntry?.privateMemo);
+
   const handleSaveMemo = async () => {
+    const wasUpdate = hasExistingMemo;
+    const isDelete = wasUpdate && memo.trim().length === 0;
     setSavingMemo(true);
     try {
       const res = await fetch(`/api/me/visits/${spot.id}/memo`, {
@@ -119,7 +132,15 @@ export function SpotDetailModal({
         return;
       }
       onVisitUpdated(data.visit);
-      setAlbumToast(`✓ ${ALBUM_COPY.memoSaved}`);
+      setAlbumToast(
+        `✓ ${
+          isDelete
+            ? ALBUM_COPY.memoDeleted
+            : wasUpdate
+              ? ALBUM_COPY.memoUpdated
+              : ALBUM_COPY.memoSaved
+        }`,
+      );
       setTimeout(() => setAlbumToast(null), 2500);
     } catch {
       alert('通信エラーによりメモを保存できませんでした');
@@ -496,12 +517,18 @@ export function SpotDetailModal({
                   </span>
                   <button
                     type="button"
-                    disabled={savingMemo}
+                    disabled={savingMemo || !canSubmitMemo}
                     onClick={handleSaveMemo}
-                    className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:bg-sky-400 text-white text-xs font-bold cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:bg-sky-300 disabled:cursor-not-allowed text-white text-xs font-bold cursor-pointer"
                   >
                     {savingMemo && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                    {savingMemo ? '保存中...' : '非公開メモを保存'}
+                    {savingMemo
+                      ? hasExistingMemo
+                        ? ALBUM_COPY.memoUpdatingButton
+                        : ALBUM_COPY.memoSavingButton
+                      : hasExistingMemo
+                        ? ALBUM_COPY.memoUpdateButton
+                        : ALBUM_COPY.memoSaveButton}
                   </button>
                 </div>
               </div>

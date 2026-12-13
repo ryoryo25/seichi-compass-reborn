@@ -1,6 +1,12 @@
 import {
   ALBUM_COPY,
+  ALBUM_PHOTO_COMPRESSION_STEPS,
+  ALBUM_PHOTO_HARD_MAX_BYTES,
+  ALBUM_PHOTO_TARGET_BYTES,
+  canSubmitPrivateMemo,
+  estimateBase64ByteLength,
   formatDistance,
+  hasSavedPrivateMemo,
   MEDIA_CATEGORY_META,
   type MaskedSpotSummary,
   type Spot,
@@ -8,6 +14,7 @@ import {
   type SpotReportReason,
   type VisitRecord,
 } from '@seichi/shared';
+import { File } from 'expo-file-system';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import * as ImagePicker from 'expo-image-picker';
 import * as Linking from 'expo-linking';
@@ -39,59 +46,91 @@ interface SpotDetailContentProps {
 async function compressMobileImageToDataUrl(
   uri: string,
 ): Promise<{ dataUrl: string; outWidth: number; outHeight: number }> {
-  const resizeToMax = async (maxDim: number, compress: number) => {
-    const initialCtx = ImageManipulator.manipulate(uri, {
-      maxWidth: maxDim,
-      maxHeight: maxDim,
-    });
-    let decodedRef: Awaited<ReturnType<typeof initialCtx.renderAsync>> | null =
-      null;
+  const deleteTempFile = (tempUri?: string) => {
+    if (!tempUri || tempUri === uri) return;
     try {
-      decodedRef = await initialCtx.renderAsync();
-      const { width: actualW, height: actualH } = decodedRef;
-      if (actualW > maxDim || actualH > maxDim) {
-        const resizeCtx = ImageManipulator.manipulate(decodedRef);
+      new File(tempUri).delete();
+    } catch {
+      // Ignore cleanup errors
+    }
+  };
+
+  const firstStep = ALBUM_PHOTO_COMPRESSION_STEPS[0];
+  const initialCtx = ImageManipulator.manipulate(uri, {
+    maxWidth: firstStep.maxDim,
+    maxHeight: firstStep.maxDim,
+  });
+  let baseRef: Awaited<ReturnType<typeof initialCtx.renderAsync>> | null = null;
+
+  try {
+    baseRef = await initialCtx.renderAsync();
+    let bestDataUrl: string | null = null;
+    let bestWidth = 0;
+    let bestHeight = 0;
+    let bestBytes = Infinity;
+
+    for (const step of ALBUM_PHOTO_COMPRESSION_STEPS) {
+      let saved: Awaited<ReturnType<typeof baseRef.saveAsync>> | null = null;
+      if (baseRef.width > step.maxDim || baseRef.height > step.maxDim) {
+        const resizeCtx = ImageManipulator.manipulate(baseRef);
         let resizedRef: Awaited<
           ReturnType<typeof resizeCtx.renderAsync>
         > | null = null;
         try {
           resizeCtx.resize(
-            actualW >= actualH ? { width: maxDim } : { height: maxDim },
+            baseRef.width >= baseRef.height
+              ? { width: step.maxDim }
+              : { height: step.maxDim },
           );
           resizedRef = await resizeCtx.renderAsync();
-          return await resizedRef.saveAsync({
+          saved = await resizedRef.saveAsync({
             format: SaveFormat.JPEG,
-            compress,
+            compress: step.quality,
             base64: true,
           });
         } finally {
           resizedRef?.release();
           resizeCtx.release();
         }
+      } else {
+        saved = await baseRef.saveAsync({
+          format: SaveFormat.JPEG,
+          compress: step.quality,
+          base64: true,
+        });
       }
-      return await decodedRef.saveAsync({
-        format: SaveFormat.JPEG,
-        compress,
-        base64: true,
-      });
-    } finally {
-      decodedRef?.release();
-      initialCtx.release();
-    }
-  };
 
-  let saved = await resizeToMax(1200, 0.72);
-  if (saved.base64 && saved.base64.length > 3_600_000) {
-    saved = await resizeToMax(800, 0.58);
+      deleteTempFile(saved.uri);
+      if (!saved.base64) continue;
+
+      const byteLength = estimateBase64ByteLength(saved.base64);
+      if (byteLength < bestBytes) {
+        bestBytes = byteLength;
+        bestDataUrl = `data:image/jpeg;base64,${saved.base64}`;
+        bestWidth = saved.width;
+        bestHeight = saved.height;
+      }
+      if (byteLength <= ALBUM_PHOTO_TARGET_BYTES) {
+        return {
+          dataUrl: `data:image/jpeg;base64,${saved.base64}`,
+          outWidth: saved.width,
+          outHeight: saved.height,
+        };
+      }
+    }
+
+    if (!bestDataUrl || bestBytes > ALBUM_PHOTO_HARD_MAX_BYTES) {
+      throw new Error('画像サイズが大きすぎるため圧縮できませんでした');
+    }
+    return {
+      dataUrl: bestDataUrl,
+      outWidth: bestWidth,
+      outHeight: bestHeight,
+    };
+  } finally {
+    baseRef?.release();
+    initialCtx.release();
   }
-  if (!saved.base64 || saved.base64.length > 4_400_000) {
-    throw new Error('画像サイズが大きすぎるため圧縮できませんでした');
-  }
-  return {
-    dataUrl: `data:image/jpeg;base64,${saved.base64}`,
-    outWidth: saved.width,
-    outHeight: saved.height,
-  };
 }
 
 export function SpotDetailContent({
@@ -160,12 +199,12 @@ export function SpotDetailContent({
     const result = useCamera
       ? await ImagePicker.launchCameraAsync({
           mediaTypes: ['images'],
-          quality: 0.9,
+          quality: 1,
           allowsEditing: false,
         })
       : await ImagePicker.launchImageLibraryAsync({
           mediaTypes: ['images'],
-          quality: 0.9,
+          quality: 1,
           allowsEditing: false,
         });
 
@@ -198,13 +237,28 @@ export function SpotDetailContent({
     }
   };
 
+  const hasExistingMemo = hasSavedPrivateMemo(visitRecord?.privateMemo);
+  const canSubmitMemo = canSubmitPrivateMemo(
+    privateMemo,
+    visitRecord?.privateMemo,
+  );
+
   const handleSaveMemo = async () => {
+    const wasUpdate = hasExistingMemo;
+    const isDelete = wasUpdate && privateMemo.trim().length === 0;
     setSavingMemo(true);
     try {
       const saved = await mobileApi.saveVisitMemo(spot.id, privateMemo);
       onVisitUpdated(saved.visit);
       await reloadSession();
-      Alert.alert('保存完了', ALBUM_COPY.memoSaved);
+      if (isDelete) {
+        Alert.alert('削除完了', ALBUM_COPY.memoDeleted);
+      } else {
+        Alert.alert(
+          wasUpdate ? '更新完了' : '保存完了',
+          wasUpdate ? ALBUM_COPY.memoUpdated : ALBUM_COPY.memoSaved,
+        );
+      }
     } catch (err) {
       Alert.alert(
         '保存失敗',
@@ -424,17 +478,28 @@ export function SpotDetailContent({
           onChangeText={setPrivateMemo}
         />
         <Pressable
-          style={[styles.saveMemoBtn, savingMemo && styles.btnDisabledSolid]}
+          style={[
+            styles.saveMemoBtn,
+            (savingMemo || !canSubmitMemo) && styles.btnDisabledSolid,
+          ]}
           onPress={() => void handleSaveMemo()}
-          disabled={savingMemo}
+          disabled={savingMemo || !canSubmitMemo}
         >
           {savingMemo ? (
             <View style={styles.btnInnerRow}>
               <ActivityIndicator size="small" color="#ffffff" />
-              <Text style={styles.saveMemoText}>保存中...</Text>
+              <Text style={styles.saveMemoText}>
+                {hasExistingMemo
+                  ? ALBUM_COPY.memoUpdatingButton
+                  : ALBUM_COPY.memoSavingButton}
+              </Text>
             </View>
           ) : (
-            <Text style={styles.saveMemoText}>非公開メモを保存</Text>
+            <Text style={styles.saveMemoText}>
+              {hasExistingMemo
+                ? ALBUM_COPY.memoUpdateButton
+                : ALBUM_COPY.memoSaveButton}
+            </Text>
           )}
         </Pressable>
       </View>

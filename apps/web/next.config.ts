@@ -2,6 +2,9 @@ import type { NextConfig } from 'next';
 
 const nextConfig: NextConfig = {
   transpilePackages: ['@seichi/shared', '@seichi/db', '@seichi/api'],
+  outputFileTracingIncludes: {
+    '/spots/[id]/opengraph-image': ['./src/app/opengraph-image.png'],
+  },
   async headers() {
     return [
       {

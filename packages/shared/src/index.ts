@@ -5,3 +5,6 @@ export * from './geo.ts';
 export * from './url-parser.ts';
 export * from './kml-importer.ts';
 export * from './ui-copy.ts';
+export * from './proximity-notify.ts';
+export * from './image-compression.ts';
+export * from './og-utils.ts';

@@ -26,7 +26,11 @@ import {
   mobileApi,
   saveSessionToken,
 } from '../api/client.ts';
-import { syncBackgroundProximityMonitoring } from '../services/geofencing.ts';
+import {
+  filterForegroundNotifiableSpots,
+  recordForegroundNotifiedSpots,
+  syncBackgroundProximityMonitoring,
+} from '../services/geofencing.ts';
 
 WebBrowser.maybeCompleteAuthSession();
 
@@ -125,6 +129,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [coords, setCoords] = useState(DEFAULT_COORDS);
   const [usingRealGps, setUsingRealGps] = useState(false);
   const [spots, setSpots] = useState<MaskedSpotSummary[]>([]);
+  const [spotsUnfiltered, setSpotsUnfiltered] = useState(false);
   const [loadingSpots, setLoadingSpots] = useState(true);
   const [selectedMember, setSelectedMember] = useState('');
   const [selectedMedia, setSelectedMedia] = useState<MediaCategory | ''>('');
@@ -196,6 +201,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshSpots = useCallback(async () => {
+    const isUnfiltered =
+      selectedMember === '' &&
+      selectedMedia === '' &&
+      selectedPrefecture === '' &&
+      debouncedTagQuery === '';
+    if (!isUnfiltered) {
+      setSpotsUnfiltered(false);
+    }
     setLoadingSpots(true);
     try {
       const res = await mobileApi.searchSpots({
@@ -215,6 +228,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         mapMode: settings.mapMode,
       });
       setSpots(res.spots);
+      setSpotsUnfiltered(isUnfiltered);
     } catch {
       // Offline / API unreachable
     } finally {
@@ -251,34 +265,76 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     void refreshSpots();
   }, [refreshSpots]);
 
-  // フォアグラウンド近接バナー（実GPS確定後のみ実行し、初期座標誤爆や30分クールダウン消費を防ぐ）
+  // フォアグラウンド近接バナー（実GPS確定・フィルタ未絞り込みかつ最新spots取得完了時のみ実行し、バックグラウンド通知履歴とも双方向同期）
   useEffect(() => {
-    if (!usingRealGps || settings.notificationMode === 'off' || spots.length === 0) {
+    if (
+      !usingRealGps ||
+      settings.notificationMode === 'off' ||
+      loadingSpots ||
+      !spotsUnfiltered ||
+      spots.length === 0 ||
+      selectedMember !== '' ||
+      selectedMedia !== '' ||
+      selectedPrefecture !== '' ||
+      debouncedTagQuery !== ''
+    ) {
       return;
     }
     const now = Date.now();
     if (now - lastForegroundNotifyTsRef.current < FOREGROUND_NOTIFY_COOLDOWN_MS) {
       return;
     }
-    const cooldownMs = settings.notificationCooldownHours * 3600 * 1000;
-    const candidates = spots.filter((s) => {
-      if (s.visitStatus !== 'unvisited') return false;
-      if (s.distanceMeters > settings.notificationRadiusMeters) return false;
-      const lastNotified = notifiedSpotTsRef.current[s.id] ?? 0;
-      if (now - lastNotified < cooldownMs) return false;
-      return s.matchesNotificationMembers !== false;
-    });
 
-    if (candidates.length > 0) {
-      lastForegroundNotifyTsRef.current = now;
-      for (const c of candidates) {
-        notifiedSpotTsRef.current[c.id] = now;
+    let cancelled = false;
+    void (async () => {
+      const persistedCandidates = await filterForegroundNotifiableSpots(
+        spots,
+        settings.notificationRadiusMeters,
+        settings.notificationCooldownHours,
+      );
+      if (cancelled || persistedCandidates.length === 0) return;
+
+      const checkNow = Date.now();
+      if (
+        checkNow - lastForegroundNotifyTsRef.current <
+        FOREGROUND_NOTIFY_COOLDOWN_MS
+      ) {
+        return;
       }
-      setNearbySummary({ count: candidates.length, nearest: candidates[0]! });
-    }
+
+      const cooldownMs = settings.notificationCooldownHours * 3600 * 1000;
+      const candidates = persistedCandidates.filter((s) => {
+        const lastNotified = notifiedSpotTsRef.current[s.id] ?? 0;
+        return checkNow - lastNotified >= cooldownMs;
+      });
+
+      if (candidates.length > 0) {
+        lastForegroundNotifyTsRef.current = checkNow;
+        for (const c of candidates) {
+          notifiedSpotTsRef.current[c.id] = checkNow;
+        }
+        await recordForegroundNotifiedSpots(
+          candidates.map((c) => c.id),
+          settings.notificationCooldownHours,
+        );
+        if (!cancelled) {
+          setNearbySummary({ count: candidates.length, nearest: candidates[0]! });
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, [
     usingRealGps,
+    loadingSpots,
+    spotsUnfiltered,
     spots,
+    selectedMember,
+    selectedMedia,
+    selectedPrefecture,
+    debouncedTagQuery,
     settings.notificationMode,
     settings.notificationRadiusMeters,
     settings.notificationCooldownHours,

@@ -1,18 +1,27 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  ALBUM_PHOTO_COMPRESSION_STEPS,
   calculateBearingDeg,
+  canSubmitPrivateMemo,
+  computeResizedDimensions,
+  createProximityNotificationCoordinator,
+  estimateBase64ByteLength,
   estimatePrefecture,
   extractMembersFromText,
   getBlurredRadarPoint,
   getCompassProximityTier,
+  hasSavedPrivateMemo,
   haversineDistanceMeters,
+  type MaskedSpotSummary,
   maskSpotTitle,
   mergeCandidatesIntoSpots,
   parseCsvToCandidates,
   parseGoogleMapsUrl,
   parseKmlToCandidates,
+  type ProximityNotifyState,
   RADAR_CIRCLE_RADIUS_METERS,
+  sanitizeOgText,
   validateAndParseReferenceUrl,
 } from '../index.ts';
 
@@ -179,5 +188,240 @@ describe('Geodesic math & member/KML/CSV extraction', () => {
     assert.equal(getCompassProximityTier(90, 40).tier, 'hot');
     assert.equal(getCompassProximityTier(250, 40).tier, 'warm');
     assert.equal(getCompassProximityTier(600, 40).tier, 'far');
+  });
+});
+
+function makeMockSpot(id: string, distanceMeters: number): MaskedSpotSummary {
+  return {
+    id,
+    displayTitle: `〇〇${id}`,
+    prefecture: '東京都',
+    episodeCount: 1,
+    arrivalRadiusMeters: 40,
+    distanceMeters,
+    bearingDeg: 0,
+    radarLat: 35.68,
+    radarLng: 139.76,
+    visibleMediaCategories: ['mv'],
+    visibleMembers: [],
+    visibleHashtags: [],
+    isUnlocked: false,
+    visitStatus: 'unvisited',
+    selfDiscovered: false,
+    matchesNotificationMembers: true,
+  };
+}
+
+describe('Proximity notification deduplication (#26)', () => {
+  it('allows only one notification when multiple triggers fire concurrently', async () => {
+    let nowMs = 1_000_000_000;
+    let stored: ProximityNotifyState = { lastGlobalTsMs: 0, cooldownMap: {} };
+    let sentCalls = 0;
+
+    const coordinator = createProximityNotificationCoordinator({
+      now: () => nowMs,
+      readState: async () => stored,
+      writeState: async (next) => {
+        stored = next;
+      },
+    });
+
+    const trigger = () =>
+      coordinator.tryNotify({
+        radiusMeters: 300,
+        cooldownHours: 24,
+        fetchSpots: async () => {
+          await new Promise((r) => setTimeout(r, 15));
+          return [makeMockSpot('spot_1', 120), makeMockSpot('spot_2', 200)];
+        },
+        sendNotification: async () => {
+          sentCalls += 1;
+        },
+      });
+
+    const outcomes = await Promise.all([trigger(), trigger(), trigger()]);
+    assert.equal(sentCalls, 1);
+    assert.equal(outcomes.filter((o) => o.sent).length, 1);
+    assert.equal(
+      outcomes.filter((o) => !o.sent && o.reason === 'in_flight').length,
+      2,
+    );
+
+    // Immediate subsequent call after completion is blocked by global cooldown
+    nowMs += 5_000;
+    const second = await trigger();
+    assert.equal(second.sent, false);
+    if (!second.sent) {
+      assert.equal(second.reason, 'global_cooldown');
+    }
+    assert.equal(sentCalls, 1);
+  });
+
+  it('does not consume global cooldown when no candidates are nearby and respects external mark', async () => {
+    let nowMs = 2_000_000_000;
+    let stored: ProximityNotifyState = { lastGlobalTsMs: 0, cooldownMap: {} };
+    let sentCalls = 0;
+
+    const coordinator = createProximityNotificationCoordinator({
+      now: () => nowMs,
+      readState: async () => stored,
+      writeState: async (next) => {
+        stored = next;
+      },
+    });
+
+    const emptyOutcome = await coordinator.tryNotify({
+      radiusMeters: 300,
+      cooldownHours: 24,
+      fetchSpots: async () => [makeMockSpot('spot_far', 900)],
+      sendNotification: async () => {
+        sentCalls += 1;
+      },
+    });
+    assert.equal(emptyOutcome.sent, false);
+    assert.equal(stored.lastGlobalTsMs, 0);
+
+    // Next check 10 seconds later with a nearby spot succeeds
+    nowMs += 10_000;
+    const nearbyOutcome = await coordinator.tryNotify({
+      radiusMeters: 300,
+      cooldownHours: 24,
+      fetchSpots: async () => [makeMockSpot('spot_near', 150)],
+      sendNotification: async () => {
+        sentCalls += 1;
+      },
+    });
+    assert.equal(nearbyOutcome.sent, true);
+    assert.equal(sentCalls, 1);
+
+    // Foreground banner marks spot_b without extending global push cooldown; getNotifiableSpots filters it out
+    nowMs += 1_000;
+    await coordinator.markSpotsNotifiedExternally(['spot_b'], 24, {
+      nowMs,
+      updateGlobalTs: false,
+    });
+    const fgRemaining = await coordinator.getNotifiableSpots(
+      [makeMockSpot('spot_b', 100), makeMockSpot('spot_c', 120)],
+      { radiusMeters: 300, cooldownHours: 24, nowMs },
+    );
+    assert.deepEqual(
+      fgRemaining.map((s) => s.id),
+      ['spot_c'],
+    );
+
+    nowMs += 31 * 60 * 1000;
+    const afterWindow = await coordinator.tryNotify({
+      radiusMeters: 300,
+      cooldownHours: 24,
+      fetchSpots: async () => [makeMockSpot('spot_b', 100)],
+      sendNotification: async () => {
+        sentCalls += 1;
+      },
+    });
+    assert.equal(afterWindow.sent, false);
+    assert.equal(sentCalls, 1);
+  });
+
+  it('prevents stale overwrite when markSpotsNotifiedExternally runs during fetchSpots and avoids consuming cooldown on send failure', async () => {
+    let nowMs = 3_000_000_000;
+    let stored: ProximityNotifyState = { lastGlobalTsMs: 0, cooldownMap: {} };
+    let sentCalls = 0;
+
+    const coordinator = createProximityNotificationCoordinator({
+      now: () => nowMs,
+      readState: async () => stored,
+      writeState: async (next) => {
+        stored = next;
+      },
+    });
+
+    // 1. In-flight fetchSpots interrupted by foreground markSpotsNotifiedExternally
+    const notifyPromise = coordinator.tryNotify({
+      radiusMeters: 300,
+      cooldownHours: 24,
+      fetchSpots: async () => {
+        await coordinator.markSpotsNotifiedExternally(['spot_race'], 24, {
+          nowMs,
+          updateGlobalTs: false,
+        });
+        return [makeMockSpot('spot_race', 100)];
+      },
+      sendNotification: async () => {
+        sentCalls += 1;
+      },
+    });
+    const raceOutcome = await notifyPromise;
+    assert.equal(raceOutcome.sent, false);
+    assert.equal(sentCalls, 0);
+    assert.equal(stored.lastGlobalTsMs, 0);
+
+    // 2. sendNotification failure must not consume cooldown, allowing immediate retry
+    let shouldFail = true;
+    await assert.rejects(
+      coordinator.tryNotify({
+        radiusMeters: 300,
+        cooldownHours: 24,
+        fetchSpots: async () => [makeMockSpot('spot_retry', 100)],
+        sendNotification: async () => {
+          if (shouldFail) throw new Error('OS scheduling failed');
+          sentCalls += 1;
+        },
+      }),
+    );
+    assert.equal(stored.lastGlobalTsMs, 0);
+
+    shouldFail = false;
+    const retryOutcome = await coordinator.tryNotify({
+      radiusMeters: 300,
+      cooldownHours: 24,
+      fetchSpots: async () => [makeMockSpot('spot_retry', 100)],
+      sendNotification: async () => {
+        sentCalls += 1;
+      },
+    });
+    assert.equal(retryOutcome.sent, true);
+    assert.equal(sentCalls, 1);
+  });
+});
+
+describe('Image compression helpers (#22), memo helpers (#27), and OG sanitization (#23)', () => {
+  it('computes resized dimensions without upscaling and estimates base64 byte lengths accurately', () => {
+    assert.deepEqual(computeResizedDimensions(4000, 3000, 960), {
+      width: 960,
+      height: 720,
+    });
+    assert.deepEqual(computeResizedDimensions(1500, 3000, 960), {
+      width: 480,
+      height: 960,
+    });
+    assert.deepEqual(computeResizedDimensions(640, 480, 960), {
+      width: 640,
+      height: 480,
+    });
+
+    assert.equal(estimateBase64ByteLength('data:image/jpeg;base64,SGVsbG8='), 5);
+    assert.equal(estimateBase64ByteLength('AQIDBA=='), 4);
+    assert.ok(ALBUM_PHOTO_COMPRESSION_STEPS.length >= 3);
+    assert.ok(ALBUM_PHOTO_COMPRESSION_STEPS[0]!.maxDim <= 960);
+
+    assert.equal(hasSavedPrivateMemo(undefined), false);
+    assert.equal(hasSavedPrivateMemo('   '), false);
+    assert.equal(hasSavedPrivateMemo('天気よかった！'), true);
+
+    assert.equal(canSubmitPrivateMemo('', undefined), false);
+    assert.equal(canSubmitPrivateMemo('   ', '   '), false);
+    assert.equal(canSubmitPrivateMemo('同じメモ', ' 同じメモ '), false);
+    assert.equal(canSubmitPrivateMemo('新しいメモ', undefined), true);
+    assert.equal(canSubmitPrivateMemo('更新メモ', '元のメモ'), true);
+    assert.equal(canSubmitPrivateMemo('', '元のメモ'), true);
+
+    assert.equal(
+      sanitizeOgText('西武学園文理\n西武文理大学\t\u0007', 20),
+      '西武学園文理 西武文理大学',
+    );
+    assert.equal(
+      sanitizeOgText('あいうえおかきくけこさしすせそ', 10),
+      'あいうえおかきくけ…',
+    );
   });
 });

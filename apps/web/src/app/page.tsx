@@ -4,13 +4,16 @@ import {
   type AuthUser,
   type ExplorerSettings,
   ExplorerSettingsSchema,
+  filterNotifiableSpots,
   formatDistance,
   getVisitStatusBadge,
+  GLOBAL_NOTIFY_MIN_INTERVAL_MS,
   haversineDistanceMeters,
   HINATAZAKA_MEMBERS,
   MEDIA_CATEGORY_META,
   type MaskedSpotSummary,
   type MediaCategory,
+  pruneExpiredCooldownMap,
   type Spot,
   type SpotComment,
   type VisitRecord,
@@ -37,6 +40,7 @@ import { SeichiMap } from '@/components/map/SeichiMap';
 import { ProfilePanel } from '@/components/profile/ProfilePanel';
 import { SettingsPanel } from '@/components/profile/SettingsPanel';
 import { RegisterSpotPanel } from '@/components/register/RegisterSpotPanel';
+import { ArrivalCelebration } from '@/components/spot/ArrivalCelebration';
 import { SpotDetailModal } from '@/components/spot/SpotDetailModal';
 
 type TabKey = 'explore' | 'map' | 'register' | 'profile';
@@ -120,6 +124,7 @@ export default function HomePage() {
 
   // 周辺スポット & 選択中コンパス（遠方スポット直接指定時のフォールバック含む）
   const [spots, setSpots] = useState<MaskedSpotSummary[]>([]);
+  const [spotsUnfiltered, setSpotsUnfiltered] = useState(false);
   const [loadingSpots, setLoadingSpots] = useState(true);
   const [selectedCompassSpotId, setSelectedCompassSpotId] = useState<string | null>(
     null,
@@ -143,11 +148,16 @@ export default function HomePage() {
     return () => window.clearTimeout(timer);
   }, [tagQuery]);
 
-  // 解禁モーダル
+  // 解禁モーダル & 到着お祝いクラッカー演出
   const [unlockedModalData, setUnlockedModalData] = useState<{
     spot: Spot;
     comments: SpotComment[];
     nearbyUnvisitedSpots: MaskedSpotSummary[];
+  } | null>(null);
+  const [celebrationData, setCelebrationData] = useState<{
+    spotTitle: string;
+    prefecture: string;
+    selfDiscovered: boolean;
   } | null>(null);
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [isUnlocking, setIsUnlocking] = useState(false);
@@ -173,7 +183,14 @@ export default function HomePage() {
           lastGlobalNotifyTsRef.current = parsed.lastGlobalTs;
         }
         if (parsed.spotTs && typeof parsed.spotTs === 'object') {
-          notifiedSpotTimestamps.current = parsed.spotTs;
+          const normalized: Record<string, number> = {};
+          for (const [k, v] of Object.entries(parsed.spotTs)) {
+            if (typeof v === 'number' && Number.isFinite(v)) {
+              // 旧ミリ秒形式を分単位へ正規化
+              normalized[k] = v > 1_000_000_000_000 ? Math.floor(v / 60_000) : v;
+            }
+          }
+          notifiedSpotTimestamps.current = normalized;
         }
       }
     } catch {
@@ -410,6 +427,11 @@ export default function HomePage() {
   // 4. 周辺スポット検索（サーバー上の訪問状態と自動統合）
   const fetchSpots = useCallback(async () => {
     if (!sessionReady) return;
+    const isUnfiltered =
+      !filterMember && !filterCategory && !filterPrefecture && !debouncedTagQuery;
+    if (!isUnfiltered) {
+      setSpotsUnfiltered(false);
+    }
     setLoadingSpots(true);
     try {
       const res = await fetch('/api/spots/search', {
@@ -435,6 +457,7 @@ export default function HomePage() {
       if (!res.ok) return;
       const data = (await res.json()) as { spots: MaskedSpotSummary[] };
       setSpots(data.spots);
+      setSpotsUnfiltered(isUnfiltered);
     } finally {
       setLoadingSpots(false);
     }
@@ -499,43 +522,52 @@ export default function HomePage() {
     visitBook,
   ]);
 
-  // 5. 接近通知検知（実GPS取得またはデモ選択後・グローバル30分間引き＋件数集約＋localStorage永続化）
+  // 5. 接近通知検知（実GPS取得またはデモ選択後・未絞り込み時・グローバル30分間引き＋件数集約＋localStorage永続化）
   useEffect(() => {
     if (
       !sessionReady ||
       !metaLoaded ||
       (!isDemoMode && !hasGpsFix) ||
       settings.notificationMode === 'off' ||
-      spots.length === 0
+      loadingSpots ||
+      !spotsUnfiltered ||
+      spots.length === 0 ||
+      filterMember !== '' ||
+      filterCategory !== '' ||
+      filterPrefecture !== '' ||
+      debouncedTagQuery !== ''
     ) {
       return;
     }
     const now = Date.now();
-    if (now - lastGlobalNotifyTsRef.current < 30 * 60 * 1000) {
+    if (now - lastGlobalNotifyTsRef.current < GLOBAL_NOTIFY_MIN_INTERVAL_MS) {
       return;
     }
-    const cooldownMs = settings.notificationCooldownHours * 3600 * 1000;
-
-    const candidates = spots.filter((s) => {
-      if (s.visitStatus !== 'unvisited') return false;
-      if (s.distanceMeters > settings.notificationRadiusMeters) return false;
-      const lastNotified = notifiedSpotTimestamps.current[s.id] ?? 0;
-      if (now - lastNotified < cooldownMs) return false;
-      return s.matchesNotificationMembers !== false;
+    const nowMin = Math.floor(now / 60_000);
+    const activeCooldownMap = pruneExpiredCooldownMap(
+      notifiedSpotTimestamps.current,
+      settings.notificationCooldownHours,
+      nowMin,
+    );
+    const candidates = filterNotifiableSpots(spots, {
+      cooldownMap: activeCooldownMap,
+      cooldownHours: settings.notificationCooldownHours,
+      radiusMeters: settings.notificationRadiusMeters,
+      nowMin,
     });
 
     if (candidates.length > 0) {
       lastGlobalNotifyTsRef.current = now;
       for (const c of candidates) {
-        notifiedSpotTimestamps.current[c.id] = now;
+        activeCooldownMap[c.id] = nowMin;
       }
+      notifiedSpotTimestamps.current = pruneExpiredCooldownMap(
+        activeCooldownMap,
+        settings.notificationCooldownHours,
+        nowMin,
+      );
       if (typeof window !== 'undefined') {
         try {
-          const validEntries = Object.entries(notifiedSpotTimestamps.current)
-            .filter(([, ts]) => now - ts < cooldownMs)
-            .sort((a, b) => b[1] - a[1])
-            .slice(0, 60);
-          notifiedSpotTimestamps.current = Object.fromEntries(validEntries);
           window.localStorage.setItem(
             'seichi_web_notify_state_v1',
             JSON.stringify({
@@ -557,7 +589,13 @@ export default function HomePage() {
     metaLoaded,
     isDemoMode,
     hasGpsFix,
+    loadingSpots,
+    spotsUnfiltered,
     spots,
+    filterMember,
+    filterCategory,
+    filterPrefecture,
+    debouncedTagQuery,
     settings.notificationMode,
     settings.notificationRadiusMeters,
     settings.notificationCooldownHours,
@@ -660,6 +698,14 @@ export default function HomePage() {
           comments: data.comments ?? [],
           nearbyUnvisitedSpots: data.nearbyUnvisitedSpots ?? [],
         });
+
+        if (mode === 'arrive') {
+          setCelebrationData({
+            spotTitle: data.spot.title,
+            prefecture: data.spot.prefecture,
+            selfDiscovered: Boolean(data.visit?.selfDiscovered),
+          });
+        }
       } finally {
         setIsUnlocking(false);
       }
@@ -678,6 +724,10 @@ export default function HomePage() {
       void handleUnlockSpot(target, 'view_unlocked');
     }
   }, [sessionReady, visitBook, handleUnlockSpot]);
+
+  const handleCelebrationFinish = useCallback(() => {
+    setCelebrationData(null);
+  }, []);
 
   const handleDemoApproach = async (spotId: string) => {
     const res = await fetch(`/api/demo/approach/${spotId}`, { method: 'POST' });
@@ -1440,6 +1490,7 @@ export default function HomePage() {
       {/* 解禁詳細モーダル（未訪問Adminの直接閲覧にも対応） */}
       {unlockedModalData && (
         <SpotDetailModal
+          key={unlockedModalData.spot.id}
           spot={unlockedModalData.spot}
           visitEntry={visitBook[unlockedModalData.spot.id]}
           currentUser={currentUser}
@@ -1459,6 +1510,16 @@ export default function HomePage() {
             fetchMeta();
             fetchSpots();
           }}
+        />
+      )}
+
+      {/* 到着お祝いクラッカー演出（#28） */}
+      {celebrationData && (
+        <ArrivalCelebration
+          spotTitle={celebrationData.spotTitle}
+          prefecture={celebrationData.prefecture}
+          selfDiscovered={celebrationData.selfDiscovered}
+          onFinish={handleCelebrationFinish}
         />
       )}
 

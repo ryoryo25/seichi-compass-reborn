@@ -1,13 +1,17 @@
 import {
+  createProximityNotificationCoordinator,
   type ExplorerSettings,
+  GLOBAL_NOTIFY_MIN_INTERVAL_MS,
   haversineDistanceMeters,
   type MaskedSpotSummary,
+  type ProximityNotifyState,
   RADAR_MAX_OFFSET_METERS,
 } from '@seichi/shared';
 import { File, Paths } from 'expo-file-system';
 import * as Location from 'expo-location';
 import * as Notifications from 'expo-notifications';
 import * as TaskManager from 'expo-task-manager';
+import { AppState } from 'react-native';
 import { mobileApi } from '../api/client.ts';
 
 export const GEOFENCE_TASK_NAME = 'SEICHI_OS_GEOFENCING_TASK';
@@ -17,8 +21,8 @@ const COOLDOWN_STORE_KEY = 'seichi_notify_cooldown_v3';
 const GLOBAL_NOTIFY_TS_KEY = 'seichi_global_notify_ts_v1';
 const SETTINGS_CACHE_KEY = 'seichi_bg_settings_v1';
 const REFRESH_REGION_ID = '__SEICHI_REFRESH_BOUNDARY__';
+const PROXIMITY_NOTIFICATION_ID = 'seichi-nearby-proximity';
 
-const GLOBAL_NOTIFY_MIN_INTERVAL_MS = 30 * 60 * 1000;
 const SPATIAL_DEDUP_METERS = 300;
 const MAX_GEOFENCE_REGIONS = 12;
 
@@ -44,73 +48,67 @@ async function readJsonFromStore<T>(key: string, fallback: T): Promise<T> {
   }
 }
 
-async function writeJsonToStore(key: string, value: unknown): Promise<void> {
-  try {
-    const file = new File(Paths.document, `${key}.json`);
-    if (!file.exists) {
-      file.create({ intermediates: true, overwrite: true });
-    }
-    await file.write(JSON.stringify(value));
-  } catch {
-    // Ignore storage errors in simulator
-  }
+const writeQueues = new Map<string, Promise<void>>();
+
+function writeJsonToStore(key: string, value: unknown): Promise<void> {
+  const prev = writeQueues.get(key) ?? Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      try {
+        const file = new File(Paths.document, `${key}.json`);
+        if (!file.exists) {
+          file.create({ intermediates: true, overwrite: true });
+        }
+        await file.write(JSON.stringify(value));
+      } catch {
+        // Ignore storage errors in simulator
+      }
+    });
+  writeQueues.set(key, next);
+  return next;
 }
 
-async function canSendGlobalNotification(): Promise<boolean> {
-  const lastGlobal = await readJsonFromStore<number>(GLOBAL_NOTIFY_TS_KEY, 0);
-  return Date.now() - lastGlobal >= GLOBAL_NOTIFY_MIN_INTERVAL_MS;
-}
+const proximityCoordinator = createProximityNotificationCoordinator({
+  minIntervalMs: GLOBAL_NOTIFY_MIN_INTERVAL_MS,
+  readState: async (): Promise<ProximityNotifyState> => {
+    const [lastGlobalTsMs, cooldownMap] = await Promise.all([
+      readJsonFromStore<number>(GLOBAL_NOTIFY_TS_KEY, 0),
+      readJsonFromStore<Record<string, number>>(COOLDOWN_STORE_KEY, {}),
+    ]);
+    return {
+      lastGlobalTsMs,
+      cooldownMap,
+    };
+  },
+  writeState: async (state) => {
+    await Promise.all([
+      writeJsonToStore(GLOBAL_NOTIFY_TS_KEY, state.lastGlobalTsMs),
+      writeJsonToStore(COOLDOWN_STORE_KEY, state.cooldownMap),
+    ]);
+  },
+});
 
-function pruneExpiredCooldowns(
-  map: Record<string, number>,
+export async function filterForegroundNotifiableSpots(
+  spots: readonly MaskedSpotSummary[],
+  radiusMeters: number,
   cooldownHours: number,
-  nowMin: number,
-): Record<string, number> {
-  const cooldownMin = Math.max(1, cooldownHours) * 60;
-  const activeEntries = Object.entries(map)
-    .filter(([, tsMin]) => typeof tsMin === 'number' && nowMin - tsMin < cooldownMin)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 500);
-  return Object.fromEntries(activeEntries);
+): Promise<MaskedSpotSummary[]> {
+  return proximityCoordinator.getNotifiableSpots(spots, {
+    radiusMeters,
+    cooldownHours,
+  });
 }
 
-async function getCooldownMap(
-  cooldownHours: number,
-): Promise<Record<string, number>> {
-  const raw = await readJsonFromStore<Record<string, number>>(
-    COOLDOWN_STORE_KEY,
-    {},
-  );
-  const nowMin = Math.floor(Date.now() / 60_000);
-  return pruneExpiredCooldowns(raw, cooldownHours, nowMin);
-}
-
-function isKeyOffCooldown(
-  map: Record<string, number>,
-  key: string,
-  cooldownHours: number,
-  nowMin: number,
-): boolean {
-  const lastMin = map[key];
-  if (lastMin === undefined) return true;
-  const cooldownMin = Math.max(1, cooldownHours) * 60;
-  return nowMin - lastMin >= cooldownMin;
-}
-
-async function markNotifiedForArea(
-  candidates: MaskedSpotSummary[],
+export async function recordForegroundNotifiedSpots(
+  spotIds: string[],
   cooldownHours: number,
 ): Promise<void> {
-  const nowMs = Date.now();
-  const nowMin = Math.floor(nowMs / 60_000);
-  await writeJsonToStore(GLOBAL_NOTIFY_TS_KEY, nowMs);
-
-  const map = await getCooldownMap(cooldownHours);
-  for (const c of candidates) {
-    map[c.id] = nowMin;
-  }
-  const pruned = pruneExpiredCooldowns(map, cooldownHours, nowMin);
-  await writeJsonToStore(COOLDOWN_STORE_KEY, pruned);
+  await proximityCoordinator.markSpotsNotifiedExternally(
+    spotIds,
+    cooldownHours,
+    { updateGlobalTs: false },
+  );
 }
 
 async function scheduleAggregatedProximityPush(
@@ -120,13 +118,20 @@ async function scheduleAggregatedProximityPush(
   const nearest = candidates[0]!;
   const distText = `残り約${Math.round(nearest.distanceMeters)}m`;
 
+  // 同一識別子の既存通知があれば置き換えて通知トレイ上の重複を防止
+  await Notifications.dismissNotificationAsync(PROXIMITY_NOTIFICATION_ID).catch(
+    () => {},
+  );
+
   if (candidates.length === 1) {
     await Notifications.scheduleNotificationAsync({
+      identifier: PROXIMITY_NOTIFICATION_ID,
       content: {
         title: '🧭 近くに未訪問の聖地が1件あります！',
         body: `『${nearest.displayTitle}』（${distText}）コンパスで探索しましょう`,
         data: { spotId: nearest.id },
         sound: 'default',
+        color: '#5bbee4',
       },
       trigger: null,
     });
@@ -134,11 +139,13 @@ async function scheduleAggregatedProximityPush(
   }
 
   await Notifications.scheduleNotificationAsync({
+    identifier: PROXIMITY_NOTIFICATION_ID,
     content: {
       title: `🧭 近くに未訪問の聖地が${candidates.length}件あります！`,
       body: `最寄り『${nearest.displayTitle}』（${distText}）ほか。探索リストを確認しましょう`,
       data: { action: 'open_explore', spotId: nearest.id },
       sound: 'default',
+      color: '#5bbee4',
     },
     trigger: null,
   });
@@ -149,49 +156,34 @@ async function findAndNotifyNearbySpots(
   lng: number,
   settings: ExplorerSettings,
 ): Promise<void> {
-  if (!(await canSendGlobalNotification())) return;
+  // アプリがフォアグラウンド表示中はアプリ内バナー側に任せ、OSプッシュとの二重表示を防ぐ
+  if (AppState.currentState === 'active') return;
 
-  const nowMin = Math.floor(Date.now() / 60_000);
-  const cooldownMap = await getCooldownMap(settings.notificationCooldownHours);
-
-  const { spots } = await mobileApi.searchSpots({
-    lat,
-    lng,
-    members:
-      settings.notificationMembers.length > 0
-        ? settings.notificationMembers
-        : undefined,
-    notificationMembers:
-      settings.notificationMembers.length > 0
-        ? settings.notificationMembers
-        : undefined,
-    limit: 80,
-    excludeUnlocked: true,
-    maskLevel: settings.maskLevel,
-    tagVisibility: settings.tagVisibility,
-    mapMode: 'treasure',
+  await proximityCoordinator.tryNotify({
+    radiusMeters: settings.notificationRadiusMeters,
+    cooldownHours: settings.notificationCooldownHours,
+    fetchSpots: async () => {
+      const { spots } = await mobileApi.searchSpots({
+        lat,
+        lng,
+        members:
+          settings.notificationMembers.length > 0
+            ? settings.notificationMembers
+            : undefined,
+        notificationMembers:
+          settings.notificationMembers.length > 0
+            ? settings.notificationMembers
+            : undefined,
+        limit: 80,
+        excludeUnlocked: true,
+        maskLevel: settings.maskLevel,
+        tagVisibility: settings.tagVisibility,
+        mapMode: 'treasure',
+      });
+      return spots;
+    },
+    sendNotification: scheduleAggregatedProximityPush,
   });
-
-  const candidates = spots.filter(
-    (s) =>
-      !s.isUnlocked &&
-      s.matchesNotificationMembers !== false &&
-      s.distanceMeters <= settings.notificationRadiusMeters &&
-      isKeyOffCooldown(
-        cooldownMap,
-        s.id,
-        settings.notificationCooldownHours,
-        nowMin,
-      ),
-  );
-
-  if (candidates.length === 0) return;
-
-  await markNotifiedForArea(
-    candidates,
-    settings.notificationCooldownHours,
-  );
-  await scheduleAggregatedProximityPush(candidates);
 }
 
 // 1. OSジオフェンス監視タスク（省電力モード: 密集エリアを空間間引きした最大12件＋更新境界1件）
@@ -459,7 +451,7 @@ export async function syncBackgroundProximityMonitoring(params: {
     foregroundService: {
       notificationTitle: '聖地コンパス お出かけ中モード稼働中',
       notificationBody: '近くの未訪問聖地を探索しています🧭',
-      notificationColor: '#0284c7',
+      notificationColor: '#5bbee4',
     },
   });
   return { active: true };

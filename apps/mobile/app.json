@@ -24,6 +24,11 @@
     },
     "android": {
       "package": "jp.seichicompass.reborn",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon-foreground.png",
+        "backgroundColor": "#5bbee4",
+        "monochromeImage": "./assets/adaptive-icon-monochrome.png"
+      },
       "permissions": [
         "ACCESS_COARSE_LOCATION",
         "ACCESS_FINE_LOCATION",
@@ -76,7 +81,13 @@
           "isAndroidBackgroundLocationEnabled": true
         }
       ],
-      "expo-notifications",
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/notification-icon.png",
+          "color": "#5bbee4"
+        }
+      ],
       "expo-image-picker"
     ],
     "experiments": {

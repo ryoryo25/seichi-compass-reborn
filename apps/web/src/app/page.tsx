@@ -124,6 +124,7 @@ export default function HomePage() {
 
   // 周辺スポット & 選択中コンパス（遠方スポット直接指定時のフォールバック含む）
   const [spots, setSpots] = useState<MaskedSpotSummary[]>([]);
+  const [spotsUnfiltered, setSpotsUnfiltered] = useState(false);
   const [loadingSpots, setLoadingSpots] = useState(true);
   const [selectedCompassSpotId, setSelectedCompassSpotId] = useState<string | null>(
     null,
@@ -426,6 +427,11 @@ export default function HomePage() {
   // 4. 周辺スポット検索（サーバー上の訪問状態と自動統合）
   const fetchSpots = useCallback(async () => {
     if (!sessionReady) return;
+    const isUnfiltered =
+      !filterMember && !filterCategory && !filterPrefecture && !debouncedTagQuery;
+    if (!isUnfiltered) {
+      setSpotsUnfiltered(false);
+    }
     setLoadingSpots(true);
     try {
       const res = await fetch('/api/spots/search', {
@@ -451,6 +457,7 @@ export default function HomePage() {
       if (!res.ok) return;
       const data = (await res.json()) as { spots: MaskedSpotSummary[] };
       setSpots(data.spots);
+      setSpotsUnfiltered(isUnfiltered);
     } finally {
       setLoadingSpots(false);
     }
@@ -515,14 +522,20 @@ export default function HomePage() {
     visitBook,
   ]);
 
-  // 5. 接近通知検知（実GPS取得またはデモ選択後・グローバル30分間引き＋件数集約＋localStorage永続化）
+  // 5. 接近通知検知（実GPS取得またはデモ選択後・未絞り込み時・グローバル30分間引き＋件数集約＋localStorage永続化）
   useEffect(() => {
     if (
       !sessionReady ||
       !metaLoaded ||
       (!isDemoMode && !hasGpsFix) ||
       settings.notificationMode === 'off' ||
-      spots.length === 0
+      loadingSpots ||
+      !spotsUnfiltered ||
+      spots.length === 0 ||
+      filterMember !== '' ||
+      filterCategory !== '' ||
+      filterPrefecture !== '' ||
+      debouncedTagQuery !== ''
     ) {
       return;
     }
@@ -576,7 +589,13 @@ export default function HomePage() {
     metaLoaded,
     isDemoMode,
     hasGpsFix,
+    loadingSpots,
+    spotsUnfiltered,
     spots,
+    filterMember,
+    filterCategory,
+    filterPrefecture,
+    debouncedTagQuery,
     settings.notificationMode,
     settings.notificationRadiusMeters,
     settings.notificationCooldownHours,

@@ -7,6 +7,7 @@ import {
   maskSpotTitle,
   sanitizeOgText,
 } from '@seichi/shared';
+import { unstable_noStore as noStore } from 'next/cache';
 import { ImageResponse } from 'next/og';
 
 export const SPOT_OG_SIZE = { width: 1200, height: 630 } as const;
@@ -44,6 +45,20 @@ async function readStaticFallbackOgPng(): Promise<Uint8Array | null> {
   return null;
 }
 
+function isSatoriSupportedFontBuffer(buf: ArrayBuffer): boolean {
+  if (buf.byteLength < 12) return false;
+  const bytes = new Uint8Array(buf, 0, 4);
+  const tag = String.fromCharCode(bytes[0]!, bytes[1]!, bytes[2]!, bytes[3]!);
+  // TrueType (00 01 00 00 / "true"), OpenType ("OTTO"), WOFF1 ("wOFF") — reject "wOF2" or HTML
+  if (tag === 'OTTO' || tag === 'wOFF' || tag === 'true') return true;
+  return (
+    bytes[0] === 0x00 &&
+    bytes[1] === 0x01 &&
+    bytes[2] === 0x00 &&
+    bytes[3] === 0x00
+  );
+}
+
 async function loadJapaneseFont(text: string): Promise<ArrayBuffer | null> {
   const uniqueChars = Array.from(new Set(Array.from(text))).sort().join('');
   if (!uniqueChars) return null;
@@ -65,16 +80,16 @@ async function loadJapaneseFont(text: string): Promise<ArrayBuffer | null> {
     });
     if (!cssRes.ok) return null;
     const css = await cssRes.text();
-    const match =
-      css.match(
-        /src:\s*url\((https:\/\/[^)]+)\)\s*format\(['"]?(?:truetype|opentype)['"]?\)/i,
-      ) ?? css.match(/src:\s*url\((https:\/\/[^)]+)\)/i);
+    const match = css.match(
+      /src:\s*url\((https:\/\/[^)]+)\)\s*format\(['"]?(?:truetype|opentype|woff)['"]?\)/i,
+    );
     if (!match?.[1]) return null;
     const fontRes = await fetch(match[1], {
       signal: AbortSignal.timeout(3000),
     });
     if (!fontRes.ok) return null;
     const data = await fontRes.arrayBuffer();
+    if (!isSatoriSupportedFontBuffer(data)) return null;
     if (fontCache.size >= MAX_FONT_CACHE_ENTRIES) {
       const oldestKey = fontCache.keys().next().value;
       if (oldestKey !== undefined) fontCache.delete(oldestKey);
@@ -339,7 +354,8 @@ export async function renderSpotOgImage(id: string): Promise<Response> {
 
   const fontData = await loadJapaneseFont(allText);
   if (!fontData) {
-    // フォント取得失敗時は豆腐 PNG を返さず、no-store で静的ブランド OG 画像を返す
+    // フォント取得失敗時は Next.js IncrementalCache およびブラウザ/CDN にキャッシュさせない
+    noStore();
     return createStaticFallbackResponse('no-store');
   }
 
@@ -559,6 +575,10 @@ export async function renderSpotOgImage(id: string): Promise<Response> {
     ),
     {
       ...SPOT_OG_SIZE,
+      headers: {
+        'Cache-Control':
+          'public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400',
+      },
       fonts: [
         {
           name: 'Noto Sans JP',

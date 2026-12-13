@@ -129,6 +129,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [coords, setCoords] = useState(DEFAULT_COORDS);
   const [usingRealGps, setUsingRealGps] = useState(false);
   const [spots, setSpots] = useState<MaskedSpotSummary[]>([]);
+  const [spotsUnfiltered, setSpotsUnfiltered] = useState(false);
   const [loadingSpots, setLoadingSpots] = useState(true);
   const [selectedMember, setSelectedMember] = useState('');
   const [selectedMedia, setSelectedMedia] = useState<MediaCategory | ''>('');
@@ -200,6 +201,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshSpots = useCallback(async () => {
+    const isUnfiltered =
+      selectedMember === '' &&
+      selectedMedia === '' &&
+      selectedPrefecture === '' &&
+      debouncedTagQuery === '';
+    if (!isUnfiltered) {
+      setSpotsUnfiltered(false);
+    }
     setLoadingSpots(true);
     try {
       const res = await mobileApi.searchSpots({
@@ -219,6 +228,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         mapMode: settings.mapMode,
       });
       setSpots(res.spots);
+      setSpotsUnfiltered(isUnfiltered);
     } catch {
       // Offline / API unreachable
     } finally {
@@ -255,11 +265,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     void refreshSpots();
   }, [refreshSpots]);
 
-  // フォアグラウンド近接バナー（実GPS確定・フィルタ未絞り込み時のみ実行し、バックグラウンド通知履歴とも双方向同期）
+  // フォアグラウンド近接バナー（実GPS確定・フィルタ未絞り込みかつ最新spots取得完了時のみ実行し、バックグラウンド通知履歴とも双方向同期）
   useEffect(() => {
     if (
       !usingRealGps ||
       settings.notificationMode === 'off' ||
+      loadingSpots ||
+      !spotsUnfiltered ||
       spots.length === 0 ||
       selectedMember !== '' ||
       selectedMedia !== '' ||
@@ -316,6 +328,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, [
     usingRealGps,
+    loadingSpots,
+    spotsUnfiltered,
     spots,
     selectedMember,
     selectedMedia,

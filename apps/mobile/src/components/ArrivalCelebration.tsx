@@ -208,7 +208,7 @@ export function ArrivalCelebration({
     void AccessibilityInfo.isReduceMotionEnabled()
       .catch(() => false)
       .then((isReduced) => {
-        if (cancelled) return;
+        if (cancelled || dismissedRef.current) return;
         setReduceMotion(Boolean(isReduced));
 
         overlayOpacity.setValue(0);

@@ -44,7 +44,7 @@ export default function UnlockedSpotDetailScreen() {
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showCelebration, setShowCelebration] = useState(false);
-  const celebrationShownRef = useRef(false);
+  const celebrationShownSpotIdRef = useRef<string | null>(null);
 
   const coordsRef = useRef(coords);
   coordsRef.current = coords;
@@ -109,13 +109,14 @@ export default function UnlockedSpotDetailScreen() {
     if (
       justArrived === '1' &&
       spot &&
+      spot.id === spotId &&
       !loading &&
-      !celebrationShownRef.current
+      celebrationShownSpotIdRef.current !== spotId
     ) {
-      celebrationShownRef.current = true;
+      celebrationShownSpotIdRef.current = spotId;
       setShowCelebration(true);
     }
-  }, [justArrived, spot, loading]);
+  }, [justArrived, spot, spotId, loading]);
 
   const handleCelebrationFinish = useCallback(() => {
     setShowCelebration(false);

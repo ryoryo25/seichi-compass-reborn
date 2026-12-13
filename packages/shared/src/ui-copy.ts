@@ -72,7 +72,27 @@ export const ALBUM_COPY = {
     '※ 自分専用の非公開アルバムです。写真とメモはクラウドに保存され、他のユーザーには公開されません。',
   photoSaved: '巡礼アルバムに写真を保存しました！',
   memoSaved: '非公開メモを保存しました！',
+  memoUpdated: '非公開メモを更新しました！',
+  memoDeleted: '非公開メモを削除しました',
+  memoSaveButton: '非公開メモを保存',
+  memoUpdateButton: '非公開メモを更新',
+  memoSavingButton: '保存中...',
+  memoUpdatingButton: '更新中...',
 } as const;
+
+export function hasSavedPrivateMemo(memo?: string | null): boolean {
+  return Boolean(memo && memo.trim().length > 0);
+}
+
+export function canSubmitPrivateMemo(
+  draft: string,
+  saved?: string | null,
+): boolean {
+  const trimmedDraft = draft.trim();
+  const trimmedSaved = (saved ?? '').trim();
+  if (!trimmedSaved && !trimmedDraft) return false;
+  return trimmedDraft !== trimmedSaved;
+}
 
 export function getVisitStatusBadge(
   visitStatus: VisitStatus,
